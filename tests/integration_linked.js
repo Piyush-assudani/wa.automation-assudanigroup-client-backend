@@ -104,6 +104,29 @@ const call = async (token, method, url, body, headers = {}) => {
   check("one line per person", rows.length === 6 && rows.find((x) => x.phone_number === P[2]).tries === 2 && rows.find((x) => x.phone_number === P[2]).status === "sent", rows);
   let item = (await call(T.a, "GET", "/api/campaigns")).data.find((c) => c.id === camp);
   check("list agrees with the report", Number(item.total_messages) === 6 && Number(item.total_reached) === 3 && Number(item.total_failed) === 3 && Number(item.waiting_count) === 1 && Number(item.remaining_count) === 0, item);
+  check("list says what can happen to the failed", Number(item.retryable_failed_count) === 0 && Number(item.never_attempted_count) === 0 && item.is_running === false, item);
+
+  // A restart leaves "in_progress" behind although nothing is being sent
+  const { tick } = require("../services/campaignScheduler");
+  const inList = async () => (await call(T.a, "GET", "/api/campaigns")).data.find((c) => c.id === camp);
+  await db.query("UPDATE campaigns SET status='in_progress' WHERE id=$1", [camp]);
+  item = await inList();
+  check("a campaign that sent just now is shown as sending", item.is_running && item.status === "in_progress", item);
+  await db.query("UPDATE campaigns SET created_at = NOW() - INTERVAL '1 hour' WHERE id=$1", [camp]);
+  await db.query("UPDATE messages SET timestamp = timestamp - INTERVAL '30 minutes' WHERE campaign_id=$1", [camp]);
+  item = await inList(); d = await detail();
+  check("a cut off campaign with nobody left is finished", [item, d].every((c) => c.is_running === false && c.status === "completed"), [item.status, d.status]);
+  await tick();
+  check("and it is saved as finished", (await one("SELECT status FROM campaigns WHERE id=$1", [camp])).status === "completed");
+  await db.query("UPDATE campaigns SET status='in_progress' WHERE id=$1", [camp]);
+  const newcomer = await one("INSERT INTO contacts(name,phone_number,user_id) VALUES('New','919100000088',$1) RETURNING id", [U.a]);
+  await db.query("INSERT INTO contact_list_members(list_id,contact_id) VALUES($1,$2)", [list, newcomer.id]);
+  item = await inList();
+  check("a cut off campaign with people left is paused", item.is_running === false && item.status === "paused" && Number(item.never_attempted_count) === 1, item);
+  await tick();
+  check("and it is saved as paused", (await one("SELECT status FROM campaigns WHERE id=$1", [camp])).status === "paused");
+  await db.query("DELETE FROM contact_list_members WHERE contact_id=$1", [newcomer.id]);
+  await db.query("DELETE FROM contacts WHERE id=$1", [newcomer.id]);
   const thread = (await call(T.a, "GET", `/api/messages/${ids[2]}`)).data.messages;
   check("chat hides the failed try that was replaced", thread.length === 1 && thread[0].status === "sent", thread);
 

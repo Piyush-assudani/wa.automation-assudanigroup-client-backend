@@ -1,7 +1,7 @@
 const db = require("../db");
 const { emitToTenant } = require("./realtime");
 const { processCampaign, reserveCampaign, releaseCampaign, isCampaignBusy } = require("./campaignProcessor");
-const { fetchRemainingContacts, inspectTemplate, buildMessages, resolveCampaignSender } = require("./campaignService");
+const { fetchRemainingContacts, countRemainingContacts, inspectTemplate, buildMessages, resolveCampaignSender } = require("./campaignService");
 
 const TICK_MS = 30 * 1000;
 const GIVE_UP_AFTER_MS = 15 * 60 * 1000;
@@ -69,7 +69,7 @@ const claimDueCampaigns = async () => {
   return result.rows;
 };
 
-/** A restart ends the sending loop. Show such campaigns as paused so they can be resumed. */
+/** A restart ends the sending loop. Such a campaign is finished when nobody is left, otherwise paused so it can be resumed. */
 const pauseInterruptedCampaigns = async (io) => {
   if (process.env.USE_REDIS === "true") return;
   const stale = await db.query(`
@@ -82,6 +82,10 @@ const pauseInterruptedCampaigns = async (io) => {
       )`);
   for (const campaign of stale.rows) {
     if (isCampaignBusy(campaign.id)) continue;
+    if ((await countRemainingContacts(campaign.id)) === 0) {
+      await setStatus(io, campaign, "completed");
+      continue;
+    }
     await setStatus(io, campaign, "paused", "Sending was interrupted. Resume to continue with the remaining recipients.");
   }
 };

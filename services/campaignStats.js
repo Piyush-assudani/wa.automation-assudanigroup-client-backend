@@ -15,9 +15,11 @@ const peopleTotalsSql = (c) => `
          COUNT(*) FILTER (WHERE best > 0)::int AS total_reached,
          COUNT(*) FILTER (WHERE tries > 1)::int AS repeated_people,
          COALESCE(SUM(tries), 0)::int AS total_tries,
-         COUNT(*) FILTER (WHERE got > 1)::int AS doubled_people
+         COUNT(*) FILTER (WHERE got > 1)::int AS doubled_people,
+         MAX(last_try) AS last_try_at
   FROM (
-    SELECT MAX(${RANK_SQL("m")}) AS best, COUNT(*) AS tries, COUNT(*) FILTER (WHERE m.status <> 'failed') AS got
+    SELECT MAX(${RANK_SQL("m")}) AS best, COUNT(*) AS tries, COUNT(*) FILTER (WHERE m.status <> 'failed') AS got,
+           MAX(m.timestamp) AS last_try
     FROM public.messages m
     WHERE m.campaign_id = ${c}.id AND m.direction = 'outbound'
     GROUP BY m.contact_id
@@ -59,4 +61,20 @@ const supersededSql = (m) => `(${m}.status = 'failed' AND ${m}.campaign_id IS NO
     AND (later.status <> 'failed' OR (later.timestamp, later.id) > (${m}.timestamp, ${m}.id))
 ))`;
 
-module.exports = { peopleTotalsSql, bestRowsSql, getRounds, supersededSql };
+/** Longer than any gap between two messages of a running campaign. */
+const QUIET_MS = 2 * 60 * 1000;
+
+/**
+ * What a campaign is really doing. A restart ends the sending but leaves "in_progress" in the
+ * database, so that word alone does not mean messages are going out.
+ */
+const liveState = (campaign, { active, lastTryAt, remaining }) => {
+  if (active) return { status: campaign.status, is_running: true };
+  if (!["in_progress", "processing"].includes(campaign.status)) return { status: campaign.status, is_running: false };
+  // Another server or a queue may be sending it, or it has only just started
+  const last = Math.max(...[campaign.created_at, campaign.scheduled_at, lastTryAt].map((t) => (t ? new Date(t).getTime() : 0)));
+  if (process.env.USE_REDIS === "true" || Date.now() - last < QUIET_MS) return { status: campaign.status, is_running: true };
+  return { status: remaining > 0 ? "paused" : "completed", is_running: false };
+};
+
+module.exports = { liveState, peopleTotalsSql, bestRowsSql, getRounds, supersededSql };

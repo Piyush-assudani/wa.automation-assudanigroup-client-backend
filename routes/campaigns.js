@@ -36,7 +36,7 @@ const { authenticate } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, getScopeUserId, getOwnerUserId, loadOwned } = require("../services/tenancy");
 const { emitToTenant } = require("../services/realtime");
 const { isReplySql, replyCountsSql } = require("../services/campaignReplies");
-const { peopleTotalsSql, bestRowsSql, getRounds } = require("../services/campaignStats");
+const { liveState, peopleTotalsSql, bestRowsSql, getRounds } = require("../services/campaignStats");
 const webWhatsApp = require("../services/webWhatsApp");
 
 // Campaigns from a linked number have the client's own text instead of a Meta template
@@ -331,7 +331,10 @@ router.get("/", async (req, res) => {
         COALESCE(ms.total_tries, 0) as total_tries,
         COALESCE(aud.total_recipients, 0) as total_recipients,
         COALESCE(aud.waiting_count, 0) as waiting_count,
-        COALESCE(aud.remaining_count, 0) as remaining_count
+        COALESCE(aud.remaining_count, 0) as remaining_count,
+        COALESCE(aud.never_attempted_count, 0) as never_attempted_count,
+        COALESCE(aud.remaining_count - aud.never_attempted_count, 0) as retryable_failed_count,
+        ms.last_try_at
       FROM public.campaigns c
       LEFT JOIN public.users u ON c.user_id = u.id
       LEFT JOIN LATERAL (${peopleTotalsSql("c")}) ms ON true
@@ -339,6 +342,7 @@ router.get("/", async (req, res) => {
         SELECT
           COUNT(*) as total_recipients,
           COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int as remaining_count,
+          COUNT(*) FILTER (WHERE ${remainingSql("c", "ct", { includeFailed: false })})::int as never_attempted_count,
           COUNT(*) FILTER (WHERE ${waitingSql("c", "ct")} AND ${remainingSql("c", "ct", { ignoreWait: true })})::int as waiting_count
         FROM public.contacts ct
         WHERE ct.id IN (
@@ -353,7 +357,7 @@ router.get("/", async (req, res) => {
     res.json(
       result.rows.map((c) => ({
         ...c,
-        is_running: isCampaignActive(c.id) || c.status === "in_progress",
+        ...liveState(c, { active: isCampaignActive(c.id), lastTryAt: c.last_try_at, remaining: c.remaining_count }),
         media_url: publicUrl(c.media_url),
       }))
     );
@@ -395,7 +399,7 @@ router.get("/:id", async (req, res) => {
     res.json({
       ...campaign,
       media_url: publicUrl(campaign.media_url),
-      is_running: isCampaignActive(campaign.id) || campaign.status === "in_progress",
+      ...liveState(campaign, { active: isCampaignActive(campaign.id), lastTryAt: totals.rows[0].last_try_at, remaining: counts.remaining }),
       stats: stats.rows,
       ...replies.rows[0],
       sender_breakdown: senders.rows,
