@@ -31,13 +31,13 @@ const dispatch = async (io, campaign) => {
     const batch = campaign.batch_size ? remaining.slice(0, campaign.batch_size) : remaining;
     handedOver = true;
     processCampaign(
-      buildMessages(batch, template.paramCount),
+      buildMessages(batch, template.paramCount, campaign.message_text),
       campaign.id,
       campaign.template_name,
       template.language || campaign.language_code || "en_US",
       io,
       campaign.media_id,
-      campaign.media_type,
+      campaign.media_type || template.headerFormat,
       campaign.media_url,
       sender.config,
       sender.phoneId,

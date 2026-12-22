@@ -9,8 +9,6 @@ const xlsx = require("xlsx");
 const db = require("../db");
 const {
   processCampaign,
-  sendCampaignMessage,
-  createSendContext,
   reserveCampaign,
   releaseCampaign,
   pauseCampaign,
@@ -20,6 +18,8 @@ const {
 const {
   listIdsSql,
   remainingSql,
+  waitingSql,
+  getAudienceCounts,
   messagedElsewhereSql,
   fetchRemainingContacts,
   inspectTemplate,
@@ -36,6 +36,11 @@ const { authenticate } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, getScopeUserId, getOwnerUserId, loadOwned } = require("../services/tenancy");
 const { emitToTenant } = require("../services/realtime");
 const { isReplySql, replyCountsSql } = require("../services/campaignReplies");
+const { peopleTotalsSql, bestRowsSql, getRounds } = require("../services/campaignStats");
+const webWhatsApp = require("../services/webWhatsApp");
+
+// Campaigns from a linked number have the client's own text instead of a Meta template
+const OWN_MESSAGE = "own_message";
 
 router.use(authenticate);
 
@@ -100,10 +105,11 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
 
     const { language_code, contact_list_ids, scheduled_at, sender_channel_id } = req.body || {};
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-    const templateName = typeof req.body?.template_name === "string" ? req.body.template_name.trim() : "";
+    let templateName = typeof req.body?.template_name === "string" ? req.body.template_name.trim() : "";
+    const messageText = typeof req.body?.message_text === "string" ? req.body.message_text.trim() : "";
 
     if (!name) return res.status(400).json({ error: "Campaign name is required." });
-    if (!templateName) return res.status(400).json({ error: "Template name is required." });
+    if (!templateName && !messageText) return res.status(400).json({ error: "Template name is required." });
     if (!contact_list_ids) return res.status(400).json({ error: "At least one contact list must be selected." });
 
     let requestedLists;
@@ -140,6 +146,18 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
 
     // Sender first: templates and uploaded media belong to the sending WhatsApp account
     const sender = await resolveSender(tenantId, sender_channel_id || null);
+    const isWeb = sender.config?.kind === "web";
+    if (isWeb) {
+      templateName = OWN_MESSAGE;
+      if (!messageText) return res.status(400).json({ error: "Write the message to send from your linked number." });
+      if (messageText.length > 4096) return res.status(400).json({ error: "The message can have at most 4096 characters." });
+      const textCheck = validateMetaContent(messageText, "Message");
+      if (!textCheck.compliant) return res.status(400).json({ error: textCheck.error });
+      const blockedReason = scheduledFor ? null : await webWhatsApp.sendingBlocked(sender.config);
+      if (blockedReason) return res.status(409).json({ error: blockedReason });
+    } else if (!templateName) {
+      return res.status(400).json({ error: "An official Meta number can only start a campaign with an approved template." });
+    }
 
     let template = null;
     try {
@@ -197,7 +215,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     if (walletError) return res.status(402).json(walletError);
 
     // Upload last, once everything else is known to be valid
-    if (req.file && (!template?.found || headerFormat)) {
+    if (req.file && (isWeb || !template?.found || headerFormat)) {
       mediaType = req.file.mimetype.startsWith("image/")
         ? "image"
         : req.file.mimetype.startsWith("video/")
@@ -208,8 +226,8 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
           error: `Template "${templateName}" requires a ${headerFormat} header, but a ${mediaType} file was uploaded.`,
         });
       }
-      mediaId = await uploadMediaToMeta(req.file.path, req.file.mimetype, sender.config);
-      if (!mediaId) return res.status(502).json({ error: "Failed to upload media to WhatsApp Meta API." });
+      if (!isWeb) mediaId = await uploadMediaToMeta(req.file.path, req.file.mimetype, sender.config);
+      if (!mediaId && !isWeb) return res.status(502).json({ error: "Failed to upload media to WhatsApp Meta API." });
       try {
         mediaUrl = await uploadFileToServer(req.file.path, "campaigns", mediaType);
         await db.query(
@@ -218,6 +236,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
           [tenantId, req.file.originalname.slice(0, 255), mediaUrl, mediaId, mediaType]
         );
       } catch (uploadErr) {
+        if (isWeb && !mediaUrl) return res.status(500).json({ error: "The file could not be saved. Try again." });
         console.warn("Media library copy skipped, proceeding with Meta ID:", uploadErr.message);
       }
     }
@@ -226,14 +245,14 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
       `INSERT INTO campaigns (
          name, template_name, contact_list_id, contact_list_ids, media_id, media_type, media_url, total_sent,
          user_id, scheduled_at, status, sender_channel_id, sender_phone_number_id, sender_phone_number,
-         sender_name, language_code, template_category, batch_size, skip_already_sent, max_consecutive_failures
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+         sender_name, language_code, template_category, batch_size, skip_already_sent, max_consecutive_failures, message_text
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
        RETURNING *`,
       [
         name.slice(0, 255), templateName, listIds[0], listIds, mediaId, mediaType, mediaUrl,
         tenantId, scheduledFor ? scheduledFor.toISOString() : null, scheduledFor ? "scheduled" : "in_progress",
         sender.channelId, sender.phoneId, sender.phone, sender.name, languageCode, category,
-        batchSize, skipAlreadySent, maxFailures,
+        batchSize, skipAlreadySent, maxFailures, isWeb ? messageText : null,
       ]
     );
     const campaign = inserted.rows[0];
@@ -274,7 +293,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
 
     if (!scheduledFor) {
       processCampaign(
-        buildMessages(recipients, template?.paramCount || 0),
+        buildMessages(recipients, template?.paramCount || 0, campaign.message_text),
         campaign.id, templateName, languageCode, req.app.get("io"),
         mediaId, mediaType, mediaUrl, sender.config, sender.phoneId, sender.phone,
         { maxConsecutiveFailures: maxFailures }
@@ -307,23 +326,20 @@ router.get("/", async (req, res) => {
         COALESCE(ms.total_delivered, 0) as total_delivered,
         COALESCE(ms.total_read, 0) as total_read,
         COALESCE(ms.total_failed, 0) as total_failed,
+        COALESCE(ms.total_reached, 0) as total_reached,
+        COALESCE(ms.repeated_people, 0) as repeated_people,
+        COALESCE(ms.total_tries, 0) as total_tries,
         COALESCE(aud.total_recipients, 0) as total_recipients,
+        COALESCE(aud.waiting_count, 0) as waiting_count,
         COALESCE(aud.remaining_count, 0) as remaining_count
       FROM public.campaigns c
       LEFT JOIN public.users u ON c.user_id = u.id
-      LEFT JOIN LATERAL (
-        SELECT
-          COUNT(*) as total_messages,
-          COUNT(*) FILTER (WHERE status = 'delivered') as total_delivered,
-          COUNT(*) FILTER (WHERE status = 'read') as total_read,
-          COUNT(*) FILTER (WHERE status = 'failed') as total_failed
-        FROM public.messages m
-        WHERE m.campaign_id = c.id
-      ) ms ON true
+      LEFT JOIN LATERAL (${peopleTotalsSql("c")}) ms ON true
       LEFT JOIN LATERAL (
         SELECT
           COUNT(*) as total_recipients,
-          COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int as remaining_count
+          COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int as remaining_count,
+          COUNT(*) FILTER (WHERE ${waitingSql("c", "ct")} AND ${remainingSql("c", "ct", { ignoreWait: true })})::int as waiting_count
         FROM public.contacts ct
         WHERE ct.id IN (
           SELECT clm.contact_id FROM public.contact_list_members clm WHERE clm.list_id = ANY(${listIdsSql("c")})
@@ -352,8 +368,8 @@ router.get("/", async (req, res) => {
 router.get("/:id", async (req, res) => {
   try {
     const { campaign } = req;
-    const [stats, senders, audience, replies] = await Promise.all([
-      db.query("SELECT status, COUNT(*) as count FROM messages WHERE campaign_id = $1 GROUP BY status", [campaign.id]),
+    const [stats, senders, counts, replies, rounds, totals] = await Promise.all([
+      db.query(`SELECT status, COUNT(*) as count FROM (${bestRowsSql}) m GROUP BY status`, [campaign.id]),
       db.query(
         `SELECT
           COALESCE(m.sender_phone_number, c.sender_phone_number, 'Default Channel') as sender_phone_number,
@@ -365,33 +381,17 @@ router.get("/:id", async (req, res) => {
           COUNT(*) FILTER (WHERE m.status = 'read') as read_count,
           COUNT(*) FILTER (WHERE m.status = 'sent') as sent_count,
           COUNT(*) FILTER (WHERE m.status = 'failed') as failed_count
-         FROM messages m
+         FROM (${bestRowsSql}) m
          JOIN campaigns c ON m.campaign_id = c.id
-         WHERE m.campaign_id = $1
          GROUP BY 1, 2, 3
          ORDER BY total_messages DESC`,
         [campaign.id]
       ),
-      db.query(
-        `SELECT
-          COUNT(*)::int AS total,
-          COUNT(*) FILTER (WHERE EXISTS (
-            SELECT 1 FROM messages m
-            WHERE m.campaign_id = c.id AND m.contact_id = ct.id AND m.status IN ('sent', 'delivered', 'read')
-          ))::int AS already_sent,
-          COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int AS remaining,
-          COUNT(*) FILTER (WHERE ${remainingSql("c", "ct", { includeFailed: false })})::int AS never_attempted
-         FROM campaigns c
-         JOIN contacts ct ON ct.id IN (
-           SELECT clm.contact_id FROM contact_list_members clm WHERE clm.list_id = ANY(${listIdsSql("c")})
-         )
-         WHERE c.id = $1`,
-        [campaign.id]
-      ),
+      getAudienceCounts(campaign.id),
       db.query(`SELECT rp.* FROM campaigns c CROSS JOIN LATERAL (${replyCountsSql("c")}) rp WHERE c.id = $1`, [campaign.id]),
+      getRounds(campaign.id),
+      db.query(`SELECT t.* FROM campaigns c CROSS JOIN LATERAL (${peopleTotalsSql("c")}) t WHERE c.id = $1`, [campaign.id]),
     ]);
-
-    const counts = audience.rows[0] || { total: 0, already_sent: 0, remaining: 0, never_attempted: 0 };
     res.json({
       ...campaign,
       media_url: publicUrl(campaign.media_url),
@@ -400,7 +400,12 @@ router.get("/:id", async (req, res) => {
       ...replies.rows[0],
       sender_breakdown: senders.rows,
       total_in_list: counts.total,
-      already_sent_count: counts.already_sent,
+      already_sent_count: totals.rows[0].total_reached,
+      people: totals.rows[0],
+      rounds,
+      waiting_count: counts.waiting,
+      waiting_until: counts.waiting_until || null,
+      unconfirmed_count: counts.unconfirmed,
       retryable_failed_count: counts.remaining - counts.never_attempted,
       never_attempted_count: counts.never_attempted,
       unsent_count: counts.remaining,
@@ -416,11 +421,11 @@ router.get("/:id", async (req, res) => {
 router.get("/:id/recipients", async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT m.id, m.contact_id, m.meta_message_id, rep.message_body AS reply_body, rep.timestamp AS replied_at,
+      `SELECT m.id, m.contact_id, m.meta_message_id, m.tries, m.first_try_at, rep.message_body AS reply_body, rep.timestamp AS replied_at,
               c.phone_number, c.name, m.status, m.timestamp, m.error_message,
               COALESCE(m.sender_phone_number, 'Default') as sender_phone_number,
               m.sender_phone_number_id
-       FROM messages m
+       FROM (${bestRowsSql}) m
        JOIN contacts c ON m.contact_id = c.id
        JOIN campaigns cp ON cp.id = m.campaign_id
        LEFT JOIN LATERAL (
@@ -428,7 +433,6 @@ router.get("/:id/recipients", async (req, res) => {
          WHERE m.status <> 'failed' AND ${isReplySql("r", "m", "cp")}
          ORDER BY r.timestamp LIMIT 1
        ) rep ON true
-       WHERE m.campaign_id = $1
        ORDER BY m.timestamp DESC`,
       [req.campaign.id]
     );
@@ -476,8 +480,99 @@ const FAILURE_FILTERS = {
 FAILURE_FILTERS["other-failed"] = `NOT (${Object.values(FAILURE_FILTERS).join(" OR ")})`;
 
 /**
+ * Sends one more round of the same campaign to people who have not received it.
+ * `onlyContacts` limits the round to some of them. Returns { status, body }.
+ */
+const startRound = async (req, { onlyContacts = null, includeFailed = true, batchSize = null, maxFailures = null } = {}) => {
+  const { campaign } = req;
+  // Reserved before the first await, so two clicks cannot both start sending
+  if (!reserveCampaign(campaign.id)) {
+    return {
+      status: 409,
+      body: {
+        error: isCampaignActive(campaign.id)
+          ? "Campaign is already actively running."
+          : "The campaign is still finishing its last message. Try again in a few seconds.",
+      },
+    };
+  }
+  let handedOver = false;
+  try {
+    let remaining = await fetchRemainingContacts(campaign.id, { includeFailed });
+    if (onlyContacts) remaining = remaining.filter((c) => onlyContacts.has(c.id));
+    if (remaining.length === 0) {
+      const counts = await getAudienceCounts(campaign.id);
+      if (counts.remaining === 0 && counts.waiting === 0) {
+        await db.query("UPDATE campaigns SET status = 'completed' WHERE id = $1", [campaign.id]);
+      }
+      const people = `${counts.waiting} ${counts.waiting === 1 ? "person has" : "people have"}`;
+      return {
+        status: 200,
+        body: {
+          success: true,
+          message: counts.waiting
+            ? `Nobody can be messaged right now. ${people} reached WhatsApp's marketing limit and can be tried again after 24 hours.`
+            : "Nobody left to message: everyone has received it, opted out, or is not on WhatsApp.",
+          resumed_count: 0,
+          retried: 0,
+          remaining_after_batch: 0,
+          waiting_count: counts.waiting,
+        },
+      };
+    }
+
+    const batch = batchSize ? remaining.slice(0, batchSize) : remaining;
+    const guard = validateCampaignGuardrails(batch.length);
+    if (!guard.allowed) return { status: 400, body: { error: guard.error } };
+
+    const sender = await resolveCampaignSender(campaign);
+    if (sender.config?.kind === "web") {
+      const blocked = await webWhatsApp.sendingBlocked(sender.config);
+      if (blocked) return { status: 409, body: { error: blocked } };
+    }
+    let template;
+    try {
+      template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
+    } catch (e) {
+      return { status: 502, body: { error: `Could not read the template from Meta: ${e.message}` } };
+    }
+    const category = template.category || campaign.template_category || "marketing";
+    const walletError = await checkWallet(campaign.user_id, batch.length, category);
+    if (walletError) return { status: 402, body: walletError };
+    await db.query("UPDATE campaigns SET template_category = $1 WHERE id = $2", [category, campaign.id]);
+
+    handedOver = true;
+    processCampaign(
+      buildMessages(batch, template.paramCount, campaign.message_text), campaign.id, campaign.template_name,
+      template.language || campaign.language_code || "en_US", req.app.get("io"),
+      campaign.media_id, campaign.media_type || template.headerFormat, campaign.media_url,
+      sender.config, sender.phoneId, sender.phone,
+      { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3 }
+    ).catch((err) => console.error("❌ Background campaign round error:", err.message));
+
+    const again = batch.filter((c) => c.was_failed).length;
+    const fresh = batch.length - again;
+    const left = remaining.length - batch.length;
+    const parts = [fresh && `${fresh} for the first time`, again && `${again} again after a failed try`].filter(Boolean).join(", ");
+    return {
+      status: 200,
+      body: {
+        success: true,
+        message: `Sending to ${batch.length} ${batch.length === 1 ? "person" : "people"}: ${parts}.${left > 0 ? ` ${left} more remain after this batch.` : ""}`,
+        resumed_count: batch.length,
+        retried: again,
+        total_remaining_before: remaining.length,
+        remaining_after_batch: left,
+      },
+    };
+  } finally {
+    if (!handedOver) releaseCampaign(campaign.id);
+  }
+};
+
+/**
  * POST /api/campaigns/:id/retry
- * One message (`message_id`) is retried in place. Anything wider becomes a new campaign.
+ * Tries failed people again inside this same campaign: one (`message_id`), some, or one kind of failure.
  */
 router.post("/:id/retry", async (req, res) => {
   try {
@@ -500,133 +595,12 @@ router.post("/:id/retry", async (req, res) => {
       filter = `AND ${FAILURE_FILTERS[category]}`;
     }
 
-    // One row per person, leaving out anyone who opted out or who has already
-    // received this template since the failure (for example through an earlier retry).
     const failed = await db.query(
-      `SELECT DISTINCT ON (m.contact_id) m.id, m.contact_id, ct.phone_number, ct.name, ct.city
-       FROM messages m
-       JOIN campaigns c ON c.id = m.campaign_id
-       JOIN contacts ct ON ct.id = m.contact_id
-       WHERE m.campaign_id = $1 AND m.status = 'failed' ${filter}
-         AND COALESCE(ct.is_opted_out, false) = false
-         AND NOT EXISTS (
-           SELECT 1 FROM messages ok
-           JOIN campaigns okc ON okc.id = ok.campaign_id
-           WHERE ok.contact_id = m.contact_id
-             AND ok.status IN ('sent', 'delivered', 'read')
-             AND (ok.campaign_id = c.id OR (
-               okc.template_name = c.template_name
-               AND okc.user_id IS NOT DISTINCT FROM c.user_id
-               AND ok.timestamp >= m.timestamp
-             ))
-         )
-       ORDER BY m.contact_id, m.timestamp DESC`,
+      `SELECT m.contact_id FROM (${bestRowsSql}) m WHERE m.status = 'failed' ${filter}`,
       params
     );
-    const toRetry = failed.rows;
-    if (toRetry.length === 0) {
-      return res.json({
-        success: true,
-        message: "Nobody left to retry: matching recipients have already received this message or opted out.",
-        retried: 0,
-        successful: 0,
-        failed: 0,
-      });
-    }
-
-    const sender = await resolveCampaignSender(campaign);
-    let template = null;
-    try {
-      template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
-    } catch (e) {
-      return res.status(502).json({ error: `Could not read the template from Meta: ${e.message}` });
-    }
-    const languageCode = template.language || campaign.language_code || "en_US";
-    const messageCategory = template.category || campaign.template_category || "marketing";
-    const mediaType = template.headerFormat || campaign.media_type;
-    const io = req.app.get("io");
-    const messages = buildMessages(toRetry, template.paramCount);
-
-    const walletError = await checkWallet(campaign.user_id, toRetry.length, messageCategory);
-    if (walletError) return res.status(402).json(walletError);
-
-    if (message_id) {
-      if (!reserveCampaign(campaign.id)) {
-        return res.status(409).json({ error: "This campaign is still sending. Try again when it has finished." });
-      }
-      try {
-        const ctx = createSendContext(campaign, {
-          languageCode, io, mediaId: campaign.media_id, mediaType, mediaUrl: campaign.media_url,
-          config: sender.config, senderPhoneId: sender.phoneId, senderPhone: sender.phone, category: messageCategory,
-        });
-        const { outcome, result, error } = await sendCampaignMessage(ctx, messages[0], toRetry[0].id);
-        if (outcome === "no_funds") return res.status(402).json({ error });
-        const ok = outcome === "sent";
-        return res.json({
-          success: ok,
-          message: ok ? "Message sent successfully." : `Retry failed: ${result?.error || "recipient opted out"}`,
-          retried: 1,
-          successful: ok ? 1 : 0,
-          failed: ok ? 0 : 1,
-        });
-      } finally {
-        releaseCampaign(campaign.id);
-      }
-    }
-
-    const time = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
-    const suffix = ` (Retry, ${time})`;
-    const newName = campaign.name.slice(0, 255 - suffix.length) + suffix;
-
-    const client = await db.getClient();
-    let newCampaign;
-    try {
-      await client.query("BEGIN");
-      const list = await client.query("INSERT INTO contact_lists (name, user_id) VALUES ($1, $2) RETURNING id", [
-        `${campaign.name.slice(0, 200)} - Failed Recipients (${toRetry.length})`,
-        campaign.user_id,
-      ]);
-      await client.query(
-        `INSERT INTO contact_list_members (list_id, contact_id)
-         SELECT $1, UNNEST($2::uuid[]) ON CONFLICT DO NOTHING`,
-        [list.rows[0].id, toRetry.map((m) => m.contact_id)]
-      );
-      const created = await client.query(
-        `INSERT INTO campaigns (
-           name, template_name, contact_list_id, contact_list_ids, media_id, media_type, media_url, total_sent,
-           user_id, status, sender_channel_id, sender_phone_number_id, sender_phone_number, sender_name,
-           language_code, template_category, max_consecutive_failures
-         ) VALUES ($1, $2, $3, ARRAY[$3::uuid], $4, $5, $6, 0, $7, 'in_progress', $8, $9, $10, $11, $12, $13, $14)
-         RETURNING *`,
-        [
-          newName, campaign.template_name, list.rows[0].id, campaign.media_id, mediaType, campaign.media_url,
-          campaign.user_id, sender.channelId, sender.phoneId, sender.phone, sender.name, languageCode,
-          messageCategory, campaign.max_consecutive_failures || 3,
-        ]
-      );
-      newCampaign = created.rows[0];
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
-
-    processCampaign(
-      messages, newCampaign.id, newCampaign.template_name, languageCode, io,
-      newCampaign.media_id, newCampaign.media_type, newCampaign.media_url,
-      sender.config, sender.phoneId, sender.phone,
-      { maxConsecutiveFailures: newCampaign.max_consecutive_failures }
-    ).catch((err) => console.error("❌ Background retry campaign processing error:", err.message));
-
-    return res.json({
-      success: true,
-      message: `Created new retry campaign "${newCampaign.name}" with ${toRetry.length} failed recipients.`,
-      new_campaign_id: newCampaign.id,
-      new_campaign: newCampaign,
-      retried: toRetry.length,
-    });
+    const result = await startRound(req, { onlyContacts: new Set(failed.rows.map((r) => r.contact_id)) });
+    res.status(result.status).json(result.body);
   } catch (err) {
     sendError(res, err, "Failed to retry campaign messages.");
   }
@@ -634,77 +608,22 @@ router.post("/:id/retry", async (req, res) => {
 
 /**
  * POST /api/campaigns/:id/resume
- * Continues with everyone who has not received this campaign yet
+ * Continues with everyone who has not received this campaign yet, first-timers first.
  */
 router.post("/:id/resume", async (req, res) => {
-  const { campaign } = req;
-  // Reserved before the first await, so two clicks cannot both start sending
-  if (!reserveCampaign(campaign.id)) {
-    return res.status(409).json({
-      error: isCampaignActive(campaign.id)
-        ? "Campaign is already actively running."
-        : "The campaign is still finishing its last message. Try again in a few seconds.",
-    });
-  }
-  let handedOver = false;
   try {
-    const batchSize = positiveInt(req.body?.batch_size);
-    const maxFailures = positiveInt(req.body?.max_consecutive_failures) || campaign.max_consecutive_failures || 3;
-
+    const { campaign } = req;
     if (!campaign.contact_list_id && !campaign.contact_list_ids?.length) {
       return res.status(400).json({ error: "Campaign does not have an associated contact list to resume." });
     }
-
-    const remaining = await fetchRemainingContacts(campaign.id, { includeFailed: req.body?.include_failed !== false });
-    if (remaining.length === 0) {
-      await db.query("UPDATE campaigns SET status = 'completed' WHERE id = $1", [campaign.id]);
-      return res.json({
-        success: true,
-        message: "All eligible recipients in this list have already been sent to.",
-        resumed_count: 0,
-        remaining_after_batch: 0,
-      });
-    }
-
-    const batch = batchSize ? remaining.slice(0, batchSize) : remaining;
-    const guard = validateCampaignGuardrails(batch.length);
-    if (!guard.allowed) return res.status(400).json({ error: guard.error });
-
-    const sender = await resolveCampaignSender(campaign);
-    let template;
-    try {
-      template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
-    } catch (e) {
-      return res.status(502).json({ error: `Could not read the template from Meta: ${e.message}` });
-    }
-    const category = template.category || campaign.template_category || "marketing";
-    const walletError = await checkWallet(campaign.user_id, batch.length, category);
-    if (walletError) return res.status(402).json(walletError);
-    await db.query("UPDATE campaigns SET template_category = $1 WHERE id = $2", [category, campaign.id]);
-
-    handedOver = true;
-    processCampaign(
-      buildMessages(batch, template.paramCount), campaign.id, campaign.template_name,
-      template.language || campaign.language_code || "en_US", req.app.get("io"),
-      campaign.media_id, campaign.media_type, campaign.media_url,
-      sender.config, sender.phoneId, sender.phone, { maxConsecutiveFailures: maxFailures }
-    ).catch((err) => console.error("❌ Background resume campaign processing error:", err.message));
-
-    const left = remaining.length - batch.length;
-    return res.json({
-      success: true,
-      message:
-        left > 0
-          ? `Resumed batch of ${batch.length} recipient(s) for "${campaign.name}" (${left} more remaining after this batch).`
-          : `Resumed campaign "${campaign.name}" for ${batch.length} remaining recipient(s).`,
-      resumed_count: batch.length,
-      total_remaining_before: remaining.length,
-      remaining_after_batch: left,
+    const result = await startRound(req, {
+      includeFailed: req.body?.include_failed !== false,
+      batchSize: positiveInt(req.body?.batch_size),
+      maxFailures: positiveInt(req.body?.max_consecutive_failures),
     });
+    res.status(result.status).json(result.body);
   } catch (err) {
     sendError(res, err, "Failed to resume campaign.");
-  } finally {
-    if (!handedOver) releaseCampaign(campaign.id);
   }
 });
 
@@ -741,10 +660,10 @@ router.get("/:id/export", async (req, res) => {
     }
     const { campaign } = req;
     const result = await db.query(
-      `SELECT m.id, c.name, c.phone_number, m.status, m.error_message, m.timestamp,
+      `SELECT m.id, c.name, c.phone_number, m.status, m.error_message, m.timestamp, m.tries, rep.message_body AS reply_body,
               COALESCE(m.sender_phone_number, $2::text, 'Default') as sender_phone_number,
               COALESCE(m.sender_phone_number_id, $3::text, '') as sender_phone_number_id
-       FROM messages m
+       FROM (${bestRowsSql}) m
        JOIN contacts c ON m.contact_id = c.id
        JOIN campaigns cp ON cp.id = m.campaign_id
        LEFT JOIN LATERAL (
@@ -752,7 +671,6 @@ router.get("/:id/export", async (req, res) => {
          WHERE m.status <> 'failed' AND ${isReplySql("r", "m", "cp")}
          ORDER BY r.timestamp LIMIT 1
        ) rep ON true
-       WHERE m.campaign_id = $1
        ORDER BY m.timestamp DESC`,
       [campaign.id, campaign.sender_phone_number, campaign.sender_phone_number_id]
     );
@@ -763,18 +681,21 @@ router.get("/:id/export", async (req, res) => {
       const err = (r.error_message || "").toLowerCase();
 
       if (r.status === "failed") {
-        if (err.includes("undeliverable") || err.includes("not on whatsapp")) {
+        if (/^not confirmed|^read e|^write e|socket hang up|econnreset|^timeout of/.test(err)) {
+          derivedStatus = "NOT CONFIRMED";
+          failureCategory = "WhatsApp never confirmed it. It may have arrived, so it is not sent again.";
+        } else if (err.includes("undeliverable") || err.includes("not on whatsapp")) {
           derivedStatus = "NOT ON WHATSAPP";
-          failureCategory = "Invalid / Non-WhatsApp Number (131026)";
+          failureCategory = "This number is not on WhatsApp";
         } else if (err.includes("ecosystem") || err.includes("spam") || err.includes("re-engagement")) {
-          derivedStatus = "SPAM / BLOCKED";
-          failureCategory = "Meta Ecosystem / Spam Rate Limit (131047)";
+          derivedStatus = "WHATSAPP LIMIT";
+          failureCategory = "WhatsApp's limit on marketing messages per person. Try again after 24 hours.";
         } else if (err.includes("rate limit") || err.includes("throughput")) {
           derivedStatus = "RATE LIMIT";
-          failureCategory = "Cloud API Rate Limit / Tier Threshold (130429)";
+          failureCategory = "Too many messages were sent at once";
         } else {
           derivedStatus = "FAILED";
-          failureCategory = "Meta Dispatch Rejection";
+          failureCategory = "WhatsApp did not accept the message";
         }
       }
 
@@ -787,6 +708,8 @@ router.get("/:id/export", async (req, res) => {
         "Recipient Name": r.name || "N/A",
         "Phone Number": `+${r.phone_number}`,
         "Delivery Status": derivedStatus,
+        "Times Tried": r.tries,
+        "First Reply": r.reply_body || "",
         "Error Category": failureCategory,
         "Detailed Error Message": r.error_message || "",
         "Last Status Timestamp": r.timestamp ? new Date(r.timestamp).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "N/A",
@@ -806,6 +729,8 @@ router.get("/:id/export", async (req, res) => {
       { wch: 22 }, // Recipient Name
       { wch: 18 }, // Phone Number
       { wch: 18 }, // Delivery Status
+      { wch: 12 }, // Times Tried
+      { wch: 30 }, // First Reply
       { wch: 30 }, // Error Category
       { wch: 45 }, // Detailed Error Message
       { wch: 24 }, // Last Status Timestamp

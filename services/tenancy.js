@@ -75,7 +75,14 @@ const loadContact = async (db, id, scopeUserId) => {
   return result.rows[0] || null;
 };
 
+/** May this workspace link numbers through WhatsApp Web? The master admin always may. */
+const isWebAllowed = async (db, userId) => {
+  const user = (await db.query("SELECT id, username, role, allow_web_whatsapp FROM public.users WHERE id = $1", [userId])).rows[0];
+  return isMasterAdmin(user) || user?.allow_web_whatsapp === true;
+};
+
 module.exports = {
+  isWebAllowed,
   MASTER_USERNAME,
   isValidUuid,
   isMasterAdmin,

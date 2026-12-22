@@ -1,5 +1,5 @@
 const jwt = require("jsonwebtoken");
-const { isValidUuid, isMasterAdmin } = require("../services/tenancy");
+const { isValidUuid, isMasterAdmin, isWebAllowed } = require("../services/tenancy");
 
 if (!process.env.JWT_SECRET && process.env.NODE_ENV === "production") {
   throw new Error("JWT_SECRET must be set in production.");
@@ -126,6 +126,7 @@ const requireWorkspaceOwner = (req, res, next) => {
 };
 
 const channelToConfig = (c) => ({
+  kind: "meta",
   channelId: c.id,
   phoneId: c.phone_number_id.trim(),
   token: c.access_token.trim(),
@@ -133,6 +134,24 @@ const channelToConfig = (c) => ({
   displayPhone: c.display_phone_number,
   verifiedName: c.verified_name || c.channel_name,
 });
+
+/** A linked WhatsApp Web number. It carries no token, and works only while the client is allowed to use it. */
+const webChannelToConfig = async (c) => {
+  const db = require("../db");
+  if (!(await isWebAllowed(db, c.user_id))) {
+    throw httpError(403, "WhatsApp Web linking is turned off for this account.");
+  }
+  return {
+    kind: "web",
+    channelId: c.id,
+    phoneId: c.phone_number_id,
+    token: null,
+    wabaId: null,
+    displayPhone: c.display_phone_number,
+    verifiedName: c.verified_name || c.channel_name,
+    dailyLimit: c.daily_limit,
+  };
+};
 
 /**
  * WhatsApp credentials for a tenant. Returns null when the shared company number
@@ -151,6 +170,7 @@ const getTenantMetaConfig = async (userId, channelId = null) => {
     if (!chan.rows[0]) {
       throw httpError(400, "The selected sender number is no longer available. Please choose another one.");
     }
+    if (chan.rows[0].kind === "web") return webChannelToConfig(chan.rows[0]);
     return channelToConfig(chan.rows[0]);
   }
 
@@ -164,7 +184,7 @@ const getTenantMetaConfig = async (userId, channelId = null) => {
   if (!user || user.whatsapp_mode !== "personal") return null;
 
   const chan = await db.query(
-    `SELECT * FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true LIMIT 1`,
+    `SELECT * FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true AND kind = 'meta' LIMIT 1`,
     [userId]
   );
   if (chan.rows[0]) return channelToConfig(chan.rows[0]);

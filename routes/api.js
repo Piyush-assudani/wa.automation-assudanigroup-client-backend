@@ -25,6 +25,7 @@ router.get("/account-health", authenticate, async (req, res) => {
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.status ? err.message : "Failed to load account health." });
   }
+  if (config?.kind === "web") return res.status(400).json({ error: "Health is reported by Meta, so it is only for official numbers." });
   const phoneId = config?.phoneId || process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = config?.token || process.env.META_ACCESS_TOKEN;
 

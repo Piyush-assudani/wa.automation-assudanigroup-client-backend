@@ -1,5 +1,7 @@
 const db = require("../db");
-const { sendTemplateMessage } = require("./metaApi");
+const crypto = require("crypto");
+const { sendTemplateMessage, sendTextMessage, sendMediaMessage } = require("./metaApi");
+const { claimRecipient, settleClaim } = require("./campaignClaims");
 const { emitToTenant } = require("./realtime");
 const { checkAndDeductMessageFund, refundMessageFund, linkFundToMessage } = require("../routes/billing");
 
@@ -24,6 +26,21 @@ const reserveCampaign = (id) => {
   return true;
 };
 const releaseCampaign = (id) => runs.delete(String(id));
+
+const MIN_GAP_MS = 150;
+const MAX_GAP_MS = 5000;
+// A linked phone is a normal WhatsApp account, so it sends at a calm, steady pace
+const WEB_GAP_MS = process.env.NODE_ENV === "test" ? 20 : 8000;
+const RATE_LIMIT_WAITS_MS = process.env.NODE_ENV === "test" ? [10, 10] : [3000, 8000, 20000];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** WhatsApp says we are too fast: leave more time between messages for the rest of this run. */
+const slowDown = (id) => {
+  const run = runs.get(String(id));
+  if (run) run.gap = Math.min((run.gap || MIN_GAP_MS) * 2, MAX_GAP_MS);
+};
+const isRateLimit = (result) =>
+  [130429, 131048, 131056, 80007, 4].includes(Number(result?.errorCode)) || /rate limit|throughput/i.test(result?.error || "");
 
 const pauseCampaign = (id) => {
   const run = runs.get(String(id));
@@ -59,32 +76,31 @@ const buildHeader = (mediaType, mediaId, mediaUrl) => {
 };
 
 /**
- * Sends one campaign message: opt-out check, wallet debit, send, save, refund on failure.
- * Pass `existingMessageId` to retry a failed message in place.
+ * Sends one campaign message: opt-out check, claim, wallet debit, send, save, refund on
+ * failure. Every try is saved as its own row, so the report can show first sends and repeats.
  */
-const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
-  const { campaign, templateName, languageCode, header, mediaUrl, config, senderPhoneId, senderPhone, category, io } = ctx;
-  const { to, contactId, bodyParams } = message;
+const sendCampaignMessage = async (ctx, message) => {
+  const { campaign, templateName, languageCode, header, mediaUrl, mediaType, config, senderPhoneId, senderPhone, category, io } = ctx;
+  const { to, contactId, bodyParams, text } = message;
+  const isWeb = config?.kind === "web";
+  const messageId = crypto.randomUUID();
+  const body = isWeb ? text || "[Image]" : `[Template: ${templateName}]`;
 
-  const save = async (status, metaId, error) => {
-    const result = existingMessageId
-      ? await db.query(
-          `UPDATE messages
-           SET status = $1, meta_message_id = $2, error_message = $3, timestamp = NOW(),
-               user_id = COALESCE(user_id, $4), sender_phone_number_id = $5, sender_phone_number = $6
-           WHERE id = $7 RETURNING *`,
-          [status, metaId, error, campaign.user_id, senderPhoneId, senderPhone, existingMessageId]
-        )
-      : await db.query(
-          `INSERT INTO messages (campaign_id, contact_id, user_id, direction, message_body, media_url,
-             meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
-           VALUES ($1, $2, $3, 'outbound', $4, $5, $6, $7, $8, NOW(), $9, $10)
-           RETURNING *`,
-          [
-            campaign.id, contactId, campaign.user_id, `[Template: ${templateName}]`, mediaUrl || null,
-            metaId, status, error, senderPhoneId, senderPhone,
-          ]
-        );
+  // The row and the claim change together, so they can never disagree
+  const save = async (status, metaId, error, claim) => {
+    const result = await db.query(
+      `WITH settled AS (
+         UPDATE campaign_claims SET state = $12 WHERE campaign_id = $2 AND contact_id = $3
+       )
+       INSERT INTO messages (id, campaign_id, contact_id, user_id, direction, message_body, media_url,
+         meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
+       VALUES ($1, $2, $3, $4, 'outbound', $5, $6, $7, $8, $9, NOW(), $10, $11)
+       RETURNING *`,
+      [
+        messageId, campaign.id, contactId, campaign.user_id, body, mediaUrl || null,
+        metaId, status, error, senderPhoneId, senderPhone, claim,
+      ]
+    );
     return result.rows[0];
   };
 
@@ -98,22 +114,27 @@ const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
       error: error || null,
     });
 
+  if (!(await claimRecipient(campaign.id, contactId))) return { outcome: "already" };
+
   const contact = await db.query("SELECT is_opted_out FROM contacts WHERE id = $1", [contactId]);
   if (contact.rows[0]?.is_opted_out) {
-    await save("failed", null, "Skipped: Recipient opted out of marketing (STOP)");
+    await save("failed", null, "Skipped: Recipient opted out of marketing (STOP)", "failed");
     progress(false, "Recipient opted out (STOP)");
     return { outcome: "skipped" };
   }
 
   let txId = null;
-  if (campaign.user_id) {
+  if (campaign.user_id && !isWeb) {
     const fund = await checkAndDeductMessageFund(campaign.user_id, {
       category,
       recipientPhone: to,
       campaignId: campaign.id,
       customDescription: `Campaign "${campaign.name}" to ${to}`,
     });
-    if (!fund.allowed) return { outcome: "no_funds", error: fund.error };
+    if (!fund.allowed) {
+      await settleClaim(campaign.id, contactId, "failed");
+      return { outcome: "no_funds", error: fund.error };
+    }
     txId = fund.txId;
     emitToTenant(io, campaign.user_id, "wallet_updated", {
       user_id: campaign.user_id,
@@ -130,13 +151,33 @@ const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
     emitToTenant(io, campaign.user_id, "wallet_updated", { user_id: campaign.user_id, type: "refund" });
   };
 
+  const components = [...header];
+  if (bodyParams?.length) components.push({ type: "body", parameters: bodyParams });
+  const dispatch = () => {
+    if (!isWeb) return sendTemplateMessage(to, templateName, languageCode, components, config, { ref: messageId });
+    return mediaUrl
+      ? sendMediaMessage(to, mediaUrl, mediaType || "image", config, { caption: text })
+      : sendTextMessage(to, text, config);
+  };
+
   let result;
   try {
-    const components = [...header];
-    if (bodyParams?.length) components.push({ type: "body", parameters: bodyParams });
-    result = await sendTemplateMessage(to, templateName, languageCode, components, config);
+    result = await dispatch();
+    // "Too fast" means it was not sent: wait and try the same person again, without a new row
+    for (const wait of RATE_LIMIT_WAITS_MS) {
+      if (result.success || result.uncertain || !isRateLimit(result)) break;
+      slowDown(campaign.id);
+      await sleep(wait);
+      result = await dispatch();
+    }
   } catch (err) {
     result = { success: false, error: err.message || "Unexpected dispatch error" };
+  }
+
+  if (result.offline) {
+    await settleClaim(campaign.id, contactId, "failed");
+    await refund(result.error);
+    return { outcome: "offline", error: result.error };
   }
 
   if (!result.success) await refund(result.error || "Meta dispatch failed");
@@ -149,7 +190,8 @@ const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
       saved = await save(
         result.success ? "sent" : "failed",
         result.messageId || null,
-        result.success ? null : result.error || "Failed to send template message via Meta API"
+        result.success ? null : result.error || "WhatsApp did not accept the message",
+        result.success ? "sent" : result.uncertain ? "unknown" : "failed"
       );
     } catch (err) {
       console.error(`Could not save message to ${to} (attempt ${attempt + 1}):`, err.message);
@@ -178,7 +220,7 @@ const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
     campaign_id: campaign.id,
     campaign_name: campaign.name,
     direction: "outbound",
-    message_body: `[Template: ${templateName}]`,
+    message_body: body,
     media_url: mediaUrl,
     meta_message_id: result.messageId,
     status: saved.status,
@@ -194,6 +236,7 @@ const createSendContext = (campaign, fields) => ({
   languageCode: fields.languageCode || campaign.language_code,
   header: buildHeader(fields.mediaType, fields.mediaId, fields.mediaUrl),
   mediaUrl: fields.mediaUrl || null,
+  mediaType: fields.mediaType || null,
   config: fields.config || null,
   senderPhoneId: fields.senderPhoneId || null,
   senderPhone: fields.senderPhone || null,
@@ -224,19 +267,20 @@ const processInMemory = async (
       templateName, languageCode, io, mediaId, mediaType, mediaUrl, config: customMetaConfig, senderPhoneId, senderPhone,
     });
     let consecutiveFailures = 0;
+    const isWeb = customMetaConfig?.kind === "web";
 
     for (let i = 0; i < messages.length; i++) {
       if (run.stop) return await pause("manual", `Campaign "${campaign.name}" paused.`);
 
       const message = messages[i];
-      const already = await db.query(
-        `SELECT 1 FROM messages
-         WHERE campaign_id = $1 AND contact_id = $2 AND status IN ('sent', 'delivered', 'read') LIMIT 1`,
-        [campaignId, message.contactId]
-      );
-      if (already.rows.length > 0) continue;
+      if (isWeb) {
+        const blocked = await require("./webWhatsApp").sendingBlocked(customMetaConfig);
+        if (blocked) return await pause("web_number", blocked);
+      }
 
-      const { outcome, result } = await sendCampaignMessage(ctx, message);
+      const { outcome, result, error } = await sendCampaignMessage(ctx, message);
+      if (outcome === "already") continue;
+      if (outcome === "offline") return await pause("web_number", error);
 
       if (outcome === "no_funds") {
         return await pause(
@@ -261,8 +305,7 @@ const processInMemory = async (
       }
 
       if (i < messages.length - 1) {
-        const delay = (i + 1) % 100 === 0 ? 500 : 100 + Math.floor(Math.random() * 100);
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await sleep(isWeb ? WEB_GAP_MS : run.gap || MIN_GAP_MS);
       }
     }
 
@@ -344,6 +387,7 @@ module.exports = {
   reserveCampaign,
   releaseCampaign,
   pauseCampaign,
+  slowDown,
   isCampaignActive,
   isCampaignBusy,
 };

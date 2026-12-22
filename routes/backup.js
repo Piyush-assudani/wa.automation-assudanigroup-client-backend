@@ -43,7 +43,7 @@ router.get("/export", async (req, res) => {
       db.query(`SELECT id, user_id, original_name, media_url, meta_media_id, resource_type, created_at FROM public.media_assets`),
       db.query(`SELECT * FROM public.messages ORDER BY timestamp ASC`),
       db.query(
-        `SELECT id, user_id, channel_name, phone_number_id, waba_id, display_phone_number, verified_name, status, is_default, created_at
+        `SELECT id, user_id, channel_name, phone_number_id, waba_id, display_phone_number, verified_name, status, is_default, kind, daily_limit, created_at
          FROM public.user_whatsapp_channels`
       ),
     ]);

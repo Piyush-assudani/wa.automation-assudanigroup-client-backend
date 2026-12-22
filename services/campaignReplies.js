@@ -26,7 +26,10 @@ const replyCountsSql = (c) => `
   SELECT COUNT(DISTINCT r.contact_id)::int AS reply_count,
          COUNT(DISTINCT r.contact_id) FILTER (WHERE r.status IS DISTINCT FROM 'read')::int AS unread_reply_count
   FROM public.messages cm
-  JOIN public.messages r ON ${isReplySql("r", "cm", c)}
+  -- OFFSET 0 keeps the lookup per person; without it the database reads every message once per campaign
+  CROSS JOIN LATERAL (
+    SELECT r.contact_id, r.status FROM public.messages r WHERE ${isReplySql("r", "cm", c)} OFFSET 0
+  ) r
   WHERE cm.campaign_id = ${c}.id AND cm.direction = 'outbound' AND cm.status IS DISTINCT FROM 'failed'`;
 
 module.exports = { isReplySql, replyCountsSql };

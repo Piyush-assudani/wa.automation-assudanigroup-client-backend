@@ -222,6 +222,60 @@ async function runRbacAndIndexMigration() {
 
     CREATE INDEX IF NOT EXISTS idx_quick_replies_user ON public.quick_replies(user_id);
     CREATE INDEX IF NOT EXISTS idx_messages_meta_id ON public.messages(meta_message_id);
+
+    -- ============================================
+    -- 7. One message per person per campaign
+    -- ============================================
+    CREATE TABLE IF NOT EXISTS public.campaign_claims (
+      campaign_id UUID NOT NULL REFERENCES public.campaigns(id) ON DELETE CASCADE,
+      contact_id UUID NOT NULL REFERENCES public.contacts(id) ON DELETE CASCADE,
+      state VARCHAR(10) NOT NULL DEFAULT 'sending',
+      tries INTEGER NOT NULL DEFAULT 1,
+      claimed_at TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (campaign_id, contact_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_messages_campaign_contact ON public.messages(campaign_id, contact_id);
+
+    -- ============================================
+    -- 8. Numbers linked through WhatsApp Web, and API keys
+    -- ============================================
+    ALTER TABLE public.users ADD COLUMN IF NOT EXISTS allow_web_whatsapp BOOLEAN DEFAULT false;
+    ALTER TABLE public.user_whatsapp_channels
+      ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT 'meta',
+      ADD COLUMN IF NOT EXISTS daily_limit INTEGER;
+    ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS message_text TEXT;
+
+    CREATE TABLE IF NOT EXISTS public.whatsapp_web_sessions (
+      channel_id UUID PRIMARY KEY REFERENCES public.user_whatsapp_channels(id) ON DELETE CASCADE,
+      status VARCHAR(20) NOT NULL DEFAULT 'connecting',
+      last_error TEXT,
+      connected_at TIMESTAMPTZ,
+      lease_owner UUID,
+      lease_until TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS public.whatsapp_web_auth (
+      channel_id UUID NOT NULL REFERENCES public.user_whatsapp_channels(id) ON DELETE CASCADE,
+      key VARCHAR(255) NOT NULL,
+      value TEXT NOT NULL,
+      PRIMARY KEY (channel_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS public.api_keys (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      name VARCHAR(80) NOT NULL,
+      user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+      sender_kind VARCHAR(10) NOT NULL,
+      channel_id UUID REFERENCES public.user_whatsapp_channels(id) ON DELETE SET NULL,
+      key_hash CHAR(64) NOT NULL UNIQUE,
+      key_hint VARCHAR(20) NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      last_used_at TIMESTAMPTZ,
+      revoked_at TIMESTAMPTZ
+    );
+    ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS api_key_id UUID;
+    CREATE INDEX IF NOT EXISTS idx_messages_api_key ON public.messages(api_key_id) WHERE api_key_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON public.messages(sender_phone_number_id, timestamp DESC);
   `;
 
   await db.query(sql);

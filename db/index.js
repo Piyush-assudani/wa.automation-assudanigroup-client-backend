@@ -6,7 +6,8 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false },
   max: 20,
-  idleTimeoutMillis: 60000,
+  idleTimeoutMillis: 10 * 60 * 1000, // opening a new connection is slow, so keep them for a while
+  keepAlive: true,
   connectionTimeoutMillis: 30000,
 });
 

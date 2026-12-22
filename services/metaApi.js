@@ -3,14 +3,22 @@ require("dotenv").config({ path: path.resolve(__dirname, "../.env") });
 const axios = require("axios");
 const fs = require("fs");
 const FormData = require("form-data");
-const { withRetry, CircuitBreaker } = require("./resilience");
+const { withRetry, CircuitBreaker, neverArrived } = require("./resilience");
 
 const metaBreaker = new CircuitBreaker({ failureThreshold: 8, cooldownMs: 30000 });
+
+const isWeb = (config) => config?.kind === "web";
+const web = () => require("./webWhatsApp");
+
+/** No answer from Meta: the message may or may not have gone out. */
+const isUncertain = (err) => !err.response && !neverArrived(err);
 
 /**
  * Returns dynamic Meta configuration from environment variables or custom user config
  */
 const getMetaConfig = (customConfig = null) => {
+  // A linked WhatsApp Web number must never fall back to the company's Meta token
+  if (isWeb(customConfig)) throw new Error("This action needs an official Meta number, not a linked WhatsApp Web number.");
   const version = customConfig?.version || process.env.META_API_VERSION || "v17.0";
   const apiBase = `https://graph.facebook.com/${version}`;
   const phoneId = customConfig?.phoneId || customConfig?.meta_phone_number_id || process.env.WHATSAPP_PHONE_NUMBER_ID;
@@ -19,7 +27,10 @@ const getMetaConfig = (customConfig = null) => {
   return { apiBase, phoneId, token, wabaId };
 };
 
-const sendTemplateMessage = async (to, templateName, languageCode = "en_US", components = [], customConfig = null) => {
+const sendTemplateMessage = async (to, templateName, languageCode = "en_US", components = [], customConfig = null, { ref } = {}) => {
+  if (isWeb(customConfig)) {
+    return { success: false, error: "Templates can only be sent from an official Meta number." };
+  }
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -43,6 +54,8 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
         name: templateName,
         language: { code: languageCode },
       },
+      // Meta repeats this in its delivery reports, so even a lost reply can be matched
+      ...(ref ? { biz_opaque_callback_data: ref } : {}),
     };
 
     if (components && components.length > 0) {
@@ -65,7 +78,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
           },
           timeout: 15000,
         }),
-      { retries: 2, baseDelayMs: 500 }
+      { retries: 2, baseDelayMs: 500, shouldRetry: neverArrived }
     );
 
     metaBreaker.recordSuccess();
@@ -87,8 +100,11 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
       detailedError = `Meta Account Error: Your custom Meta credentials (test number / token) cannot access Paid Message Account. Please switch to Company Channel in Settings or add a payment method in Meta Business Suite.`;
     }
 
+    if (isUncertain(err)) detailedError = `Not confirmed by WhatsApp: ${err.message}`;
+
     return {
       success: false,
+      uncertain: isUncertain(err),
       error: detailedError,
       errorCode: metaErr?.code || null,
       errorSubcode: metaErr?.error_subcode || null,
@@ -100,6 +116,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
 const quote = (replyTo) => (replyTo ? { context: { message_id: replyTo } } : {});
 
 const sendTextMessage = async (to, text, customConfig = null, { replyTo } = {}) => {
+  if (isWeb(customConfig)) return web().sendText(customConfig, to, text, { replyTo });
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -135,7 +152,7 @@ const sendTextMessage = async (to, text, customConfig = null, { replyTo } = {}) 
           },
           timeout: 15000,
         }),
-      { retries: 2, baseDelayMs: 500 }
+      { retries: 2, baseDelayMs: 500, shouldRetry: neverArrived }
     );
 
     metaBreaker.recordSuccess();
@@ -150,12 +167,14 @@ const sendTextMessage = async (to, text, customConfig = null, { replyTo } = {}) 
     console.error("❌ Meta API sendText error:", err.response?.data || err.message);
     return {
       success: false,
-      error: err.response?.data?.error?.message || err.message,
+      uncertain: isUncertain(err),
+      error: isUncertain(err) ? `Not confirmed by WhatsApp: ${err.message}` : err.response?.data?.error?.message || err.message,
     };
   }
 };
 
 const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = null, { replyTo, caption } = {}) => {
+  if (isWeb(customConfig)) return web().sendMedia(customConfig, to, mediaUrl, type, { replyTo, caption });
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -192,7 +211,8 @@ const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = nul
     console.error("❌ Meta API sendMedia error:", err.response?.data || err.message);
     return {
       success: false,
-      error: err.response?.data?.error?.message || err.message,
+      uncertain: isUncertain(err),
+      error: isUncertain(err) ? `Not confirmed by WhatsApp: ${err.message}` : err.response?.data?.error?.message || err.message,
     };
   }
 };
@@ -234,12 +254,14 @@ const sendMediaById = async (to, mediaId, type = "image", customConfig = null, {
     console.error("❌ Meta API sendMediaById error:", err.response?.data || err.message);
     return {
       success: false,
-      error: err.response?.data?.error?.message || err.message,
+      uncertain: isUncertain(err),
+      error: isUncertain(err) ? `Not confirmed by WhatsApp: ${err.message}` : err.response?.data?.error?.message || err.message,
     };
   }
 };
 
 const uploadMediaToMeta = async (filePath, mimeType, customConfig = null) => {
+  if (isWeb(customConfig)) return null;
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {

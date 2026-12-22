@@ -27,6 +27,21 @@ const upload = multer({
 // Cache map per tenant WABA to prevent cross-account template leaks
 const templateCacheMap = new Map();
 const TEMPLATE_CACHE_TTL = 30 * 1000; // 30 seconds
+const TEMPLATE_STALE_TTL = 5 * 60 * 1000; // after 30 s the saved list is still shown at once, and renewed behind it
+const templateRefreshes = new Set();
+
+const refreshInBackground = (conf, cacheKey) => {
+  if (templateRefreshes.has(cacheKey)) return;
+  templateRefreshes.add(cacheKey);
+  const before = templateCacheMap.get(cacheKey);
+  getTemplates(conf)
+    .then((data) => {
+      // A template created or deleted meanwhile emptied the cache; do not put the old list back
+      if (templateCacheMap.get(cacheKey) === before) templateCacheMap.set(cacheKey, { data, time: Date.now() });
+    })
+    .catch((err) => console.warn(`Could not renew templates for WABA ${conf.wabaId}:`, err.message))
+    .finally(() => templateRefreshes.delete(cacheKey));
+};
 
 /**
  * GET /api/templates
@@ -46,7 +61,7 @@ router.get("/", async (req, res) => {
       const userChannelsRes = await db.query(
         `SELECT id, channel_name, phone_number_id, waba_id, access_token, display_phone_number, verified_name, is_default
          FROM public.user_whatsapp_channels
-         WHERE user_id = $1
+         WHERE user_id = $1 AND kind = 'meta'
          ORDER BY is_default DESC, created_at ASC`,
         [effectiveUserId]
       ).catch(() => ({ rows: [] }));
@@ -121,6 +136,9 @@ router.get("/", async (req, res) => {
       let tpls;
       if (!forceRefresh && cached && now - cached.time < TEMPLATE_CACHE_TTL) {
         tpls = cached.data;
+      } else if (!forceRefresh && cached && now - cached.time < TEMPLATE_STALE_TTL) {
+        tpls = cached.data;
+        refreshInBackground(conf, cacheKey);
       } else {
         try {
           tpls = await getTemplates(conf);

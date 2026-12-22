@@ -23,7 +23,7 @@ net.Socket.prototype.connect = function (...args) {
   return realConnect.apply(this, args);
 };
 
-const meta = { sent: [], failFor: new Map(), delay: 0, seq: 0, templates: [] };
+const meta = { sent: [], failFor: new Map(), breakFor: new Set(), delay: 0, seq: 0, templates: [] };
 const axios = require("axios");
 axios.defaults.adapter = async (config) => {
   const ok = (data) => ({ data, status: 200, statusText: "OK", headers: {}, config });
@@ -31,6 +31,11 @@ axios.defaults.adapter = async (config) => {
   if (config.method === "post" && /\/messages$/.test(config.url)) {
     if (meta.delay) await new Promise((r) => setTimeout(r, meta.delay));
     const body = JSON.parse(config.data);
+    // The connection drops after the request left: nobody knows whether it arrived
+    if (meta.breakFor.has(body.to)) {
+      meta.sent.push({ to: body.to, id: null, body });
+      throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    }
     const error = meta.failFor.get(body.to);
     if (error) throw Object.assign(new Error(error.message), { response: { status: 400, data: { error } } });
     const id = `wamid.${++meta.seq}`;

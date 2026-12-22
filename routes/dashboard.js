@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require("../db");
 const { authenticate } = require("../middleware/authMiddleware");
 const { getScopeUserId } = require("../services/tenancy");
+const { supersededSql } = require("../services/campaignStats");
 
 // In-memory cache for dashboard stats (5-second TTL, can be bypassed with ?nocache=1 or cleared)
 const dashboardCache = new Map();
@@ -37,33 +38,7 @@ router.get("/", async (req, res) => {
       }
     }
 
-    // 1. Total Contacts
-    let contactsCount = 0;
-    if (effectiveUserId) {
-      const resC = await db.query(
-        "SELECT COUNT(*) FROM public.contacts WHERE user_id = $1",
-        [effectiveUserId]
-      );
-      contactsCount = parseInt(resC.rows[0]?.count || 0, 10);
-    } else {
-      const resC = await db.query("SELECT COUNT(*) FROM public.contacts");
-      contactsCount = parseInt(resC.rows[0]?.count || 0, 10);
-    }
-
-    // 2. Total Contact Lists
-    let listsCount = 0;
-    if (effectiveUserId) {
-      const resL = await db.query(
-        "SELECT COUNT(*) FROM public.contact_lists WHERE user_id = $1",
-        [effectiveUserId]
-      );
-      listsCount = parseInt(resL.rows[0]?.count || 0, 10);
-    } else {
-      const resL = await db.query("SELECT COUNT(*) FROM public.contact_lists");
-      listsCount = parseInt(resL.rows[0]?.count || 0, 10);
-    }
-
-    // 3. Campaigns count and totals
+    // Campaigns count and totals
     let campaignWhere = [];
     let campaignParams = [];
     if (effectiveUserId) {
@@ -78,17 +53,7 @@ router.get("/", async (req, res) => {
     }
     const campWhereStr = campaignWhere.length > 0 ? `WHERE ${campaignWhere.join(" AND ")}` : "";
 
-    const campaignsRes = await db.query(
-      `SELECT 
-        COUNT(*) as total_campaigns
-      FROM public.campaigns
-      ${campWhereStr}`,
-      campaignParams
-    );
-    const c = campaignsRes.rows[0] || {};
-    const totalCampaigns = parseInt(c.total_campaigns || 0, 10);
-
-    // 4. Message counts from messages table
+    // Message counts from messages table
     let msgWhere = [];
     let msgParams = [];
     let msgFrom = "public.messages m";
@@ -104,18 +69,28 @@ router.get("/", async (req, res) => {
         `${istDate("m.timestamp")} BETWEEN $${msgParams.length - 1}::date AND $${msgParams.length}::date`
       );
     }
+    // Someone who failed first and then got it is not a failure
+    msgWhere.push(`NOT ${supersededSql("m")}`);
     const msgWhereStr = msgWhere.length > 0 ? `WHERE ${msgWhere.join(" AND ")}` : "";
 
-    const msgsRes = await db.query(
-      `SELECT 
-        m.direction,
-        m.status,
-        COUNT(*) as count
-      FROM ${msgFrom}
-      ${msgWhereStr}
-      GROUP BY m.direction, m.status`,
-      msgParams
-    );
+    const countOf = async (table) => {
+      const mine = effectiveUserId ? "WHERE user_id = $1" : "";
+      const found = await db.query(`SELECT COUNT(*)::int AS n FROM public.${table} ${mine}`, effectiveUserId ? [effectiveUserId] : []);
+      return found.rows[0].n;
+    };
+    const [contactsCount, listsCount, campaignsRes, msgsRes] = await Promise.all([
+      countOf("contacts"),
+      countOf("contact_lists"),
+      db.query(`SELECT COUNT(*)::int AS n FROM public.campaigns ${campWhereStr}`, campaignParams),
+      db.query(
+        `SELECT m.direction, m.status, COUNT(*) as count
+         FROM ${msgFrom}
+         ${msgWhereStr}
+         GROUP BY m.direction, m.status`,
+        msgParams
+      ),
+    ]);
+    const totalCampaigns = campaignsRes.rows[0].n;
 
     let totalMessagesReceived = 0;
     let exactSent = 0;

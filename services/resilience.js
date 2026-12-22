@@ -14,16 +14,25 @@ const isTransientError = (err) => {
 };
 
 /**
+ * A message may be posted again only when the first try certainly never reached
+ * WhatsApp. After a timeout or a dropped connection it may already be on the phone.
+ */
+const neverArrived = (err) =>
+  err?.response?.status === 429 ||
+  ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"].includes(err?.code) ||
+  err?.syscall === "connect";
+
+/**
  * Executes an async function with exponential backoff + jitter on transient failures.
  */
-async function withRetry(fn, { retries = 2, baseDelayMs = 400 } = {}) {
+async function withRetry(fn, { retries = 2, baseDelayMs = 400, shouldRetry = isTransientError } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt >= retries || !isTransientError(err)) {
+      if (attempt >= retries || !shouldRetry(err)) {
         throw err;
       }
       const jitter = Math.floor(Math.random() * 150);
@@ -87,5 +96,6 @@ module.exports = {
   withRetry,
   CircuitBreaker,
   isTransientError,
+  neverArrived,
 };
 

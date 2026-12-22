@@ -3,7 +3,8 @@ const router = express.Router();
 const bcrypt = require("bcryptjs");
 const db = require("../db");
 const { authenticate, requireMasterAdmin, requireAdmin, requireWorkspaceOwner, invalidateSession } = require("../middleware/authMiddleware");
-const { isValidUuid, isMasterAdmin, MASTER_USERNAME } = require("../services/tenancy");
+const { isValidUuid, isMasterAdmin, isWebAllowed, MASTER_USERNAME } = require("../services/tenancy");
+const webWhatsApp = require("../services/webWhatsApp");
 const { emitToTenant, disconnectAccount } = require("../services/realtime");
 const brand = require("../config/brand");
 const { getAccountHealth } = require("../services/metaApi");
@@ -25,13 +26,16 @@ router.param("id", (req, res, next, id) =>
  */
 router.get("/me", async (req, res) => {
   try {
-    const result = await db.query(
-      `SELECT id, username, role, parent_client_id, whatsapp_mode, status,
-              meta_display_phone_number, meta_verified_name,
-              COALESCE(show_billing, true) AS show_billing
-       FROM public.users WHERE id = $1`,
-      [req.user.id]
-    );
+    const [result, webWhatsapp] = await Promise.all([
+      db.query(
+        `SELECT id, username, role, parent_client_id, whatsapp_mode, status,
+                meta_display_phone_number, meta_verified_name,
+                COALESCE(show_billing, true) AS show_billing
+         FROM public.users WHERE id = $1`,
+        [req.user.id]
+      ),
+      isWebAllowed(db, req.targetUserId),
+    ]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "User not found" });
@@ -42,6 +46,7 @@ router.get("/me", async (req, res) => {
       user: {
         ...u,
         show_billing: req.user.show_billing,
+        web_whatsapp: webWhatsapp,
       },
     });
   } catch (err) {
@@ -138,7 +143,7 @@ router.post("/channel-config", requireWorkspaceOwner, async (req, res) => {
     if (mode === "personal") {
       const saved = await db.query(
         `SELECT meta_phone_number_id, meta_access_token,
-                EXISTS (SELECT 1 FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true) AS has_channel
+                EXISTS (SELECT 1 FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true AND kind = 'meta') AS has_channel
          FROM public.users WHERE id = $1`,
         [effectiveUserId]
       );
@@ -259,10 +264,18 @@ router.get("/channels", async (req, res) => {
     const channelsRes = await db.query(
       `SELECT id, channel_name, phone_number_id, waba_id, display_phone_number, verified_name, status, is_default, created_at
        FROM public.user_whatsapp_channels
-       WHERE user_id = $1
+       WHERE user_id = $1 AND kind = 'meta'
        ORDER BY is_default DESC, created_at ASC`,
       [effectiveUserId]
     );
+    // Linked numbers come separately: they have no templates and never act as the official default
+    const linkedRes = (await isWebAllowed(db, effectiveUserId))
+      ? await db.query(
+          `SELECT id, channel_name, display_phone_number, verified_name FROM public.user_whatsapp_channels
+           WHERE user_id = $1 AND kind = 'web' AND display_phone_number IS NOT NULL ORDER BY created_at`,
+          [effectiveUserId]
+        )
+      : { rows: [] };
 
     const userRes = await db.query(
       `SELECT whatsapp_mode, meta_phone_number_id, meta_display_phone_number, meta_verified_name FROM public.users WHERE id = $1`,
@@ -283,6 +296,7 @@ router.get("/channels", async (req, res) => {
 
     return res.json({
       channels: channelsRes.rows,
+      web_channels: linkedRes.rows.map((c) => ({ ...c, kind: "web", connected: webWhatsApp.isConnected(c.id) })),
       company: companyConfig,
       active_mode: user?.whatsapp_mode || "company",
     });
@@ -329,7 +343,7 @@ router.post("/channels", requireWorkspaceOwner, async (req, res) => {
 
     // The first number a workspace connects becomes its default
     const existingChannels = await db.query(
-      "SELECT 1 FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true AND phone_number_id <> $2 LIMIT 1",
+      "SELECT 1 FROM public.user_whatsapp_channels WHERE user_id = $1 AND is_default = true AND kind = 'meta' AND phone_number_id <> $2 LIMIT 1",
       [effectiveUserId, cleanPhoneId]
     );
     const makeDefault = !!is_default || existingChannels.rows.length === 0;
@@ -387,7 +401,7 @@ router.patch("/channels/:id/default", requireWorkspaceOwner, async (req, res) =>
 
   try {
     const chanRes = await db.query(
-      `SELECT * FROM public.user_whatsapp_channels WHERE id = $1 AND user_id = $2`,
+      `SELECT * FROM public.user_whatsapp_channels WHERE id = $1 AND user_id = $2 AND kind = 'meta'`,
       [id, effectiveUserId]
     );
 
@@ -441,7 +455,7 @@ router.delete("/channels/:id", requireWorkspaceOwner, async (req, res) => {
     }
 
     const delRes = await db.query(
-      `DELETE FROM public.user_whatsapp_channels WHERE id = $1 AND user_id = $2 RETURNING id, channel_name, is_default, phone_number_id`,
+      `DELETE FROM public.user_whatsapp_channels WHERE id = $1 AND user_id = $2 AND kind = 'meta' RETURNING id, channel_name, is_default, phone_number_id`,
       [id, effectiveUserId]
     );
 
@@ -453,7 +467,7 @@ router.delete("/channels/:id", requireWorkspaceOwner, async (req, res) => {
     if (delRes.rows[0].is_default) {
       const next = await db.query(
         `UPDATE public.user_whatsapp_channels SET is_default = true
-         WHERE id = (SELECT id FROM public.user_whatsapp_channels WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1)
+         WHERE id = (SELECT id FROM public.user_whatsapp_channels WHERE user_id = $1 AND kind = 'meta' ORDER BY created_at ASC LIMIT 1)
          RETURNING *`,
         [effectiveUserId]
       );
@@ -502,6 +516,7 @@ router.get("/", requireMasterAdmin, async (req, res) => {
         wallet_balance,
         currency,
         COALESCE(show_billing, true) as show_billing,
+        COALESCE(allow_web_whatsapp, false) as allow_web_whatsapp,
         created_at 
       FROM public.users 
       ORDER BY 
@@ -803,7 +818,10 @@ router.put("/:id", requireMasterAdmin, async (req, res) => {
 
     invalidateSession();
     const io = req.app.get("io");
-    if (finalStatus !== "active") disconnectAccount(io, id);
+    if (finalStatus !== "active") {
+      disconnectAccount(io, id);
+      await webWhatsApp.stopTenant(id);
+    }
     emitToTenant(io, id, "billing_visibility_changed", { user_id: id, show_billing: finalShowBilling });
     emitToTenant(io, id, "user_updated", { id, show_billing: finalShowBilling });
 
@@ -827,6 +845,30 @@ router.put("/:id", requireMasterAdmin, async (req, res) => {
   } catch (err) {
     console.error("Update user error:", err);
     return res.status(500).json({ error: "Failed to update user." });
+  }
+});
+
+/**
+ * PATCH /api/users/:id/web-whatsapp { allowed }
+ * Lets one client link numbers through WhatsApp Web (Master Admin only).
+ * Switching it off disconnects their linked numbers but keeps the chats.
+ */
+router.patch("/:id/web-whatsapp", requireMasterAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (typeof req.body?.allowed !== "boolean") return res.status(400).json({ error: "Choose on or off." });
+    const result = await db.query(
+      `UPDATE public.users SET allow_web_whatsapp = $1 WHERE id = $2 AND parent_client_id IS NULL
+       RETURNING id, username, allow_web_whatsapp`,
+      [req.body.allowed, id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "Client not found. Team logins use their client's setting." });
+    if (!req.body.allowed) await webWhatsApp.stopTenant(id);
+    emitToTenant(req.app.get("io"), id, "web_whatsapp_changed", { user_id: id, allowed: req.body.allowed });
+    res.json({ user: result.rows[0] });
+  } catch (err) {
+    console.error("Web WhatsApp access error:", err);
+    res.status(500).json({ error: "Failed to change WhatsApp Web access." });
   }
 });
 

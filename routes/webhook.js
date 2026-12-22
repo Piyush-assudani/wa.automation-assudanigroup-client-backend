@@ -3,17 +3,9 @@ const router = express.Router();
 const db = require("../db");
 const { downloadMediaFromMeta } = require("../services/metaApi");
 const { uploadBufferToServer } = require("../services/localStorageService");
-const { emitToTenant } = require("../services/realtime");
+const { saveIncoming, applyStatus } = require("../services/deliveryEvents");
+const { isValidUuid } = require("../services/tenancy");
 const crypto = require("crypto");
-const { invalidateDashboardCache } = require("./dashboard");
-
-// Status hierarchy — higher number = more progressed
-const STATUS_PRIORITY = {
-  failed: 0,
-  sent: 1,
-  delivered: 2,
-  read: 3,
-};
 
 // Messages being handled right now (Meta re-sends a webhook it thinks was missed)
 const inFlight = new Set();
@@ -36,7 +28,7 @@ const hasValidSignature = (req) => {
 const resolveReceiver = async (phoneId) => {
   if (!phoneId) return { owners: [], config: null };
   const result = await db.query(
-    `SELECT user_id, phone_number_id, access_token FROM public.user_whatsapp_channels WHERE phone_number_id = $1
+    `SELECT user_id, phone_number_id, access_token FROM public.user_whatsapp_channels WHERE phone_number_id = $1 AND kind = 'meta'
      UNION ALL
      SELECT id, meta_phone_number_id, meta_access_token FROM public.users
      WHERE meta_phone_number_id = $1 AND meta_access_token IS NOT NULL AND whatsapp_mode = 'personal'`,
@@ -228,71 +220,18 @@ router.post("/", async (req, res) => {
               );
               const tenantId = await resolveTenant(from, existingContact.rows[0], receiver.owners);
 
-              // Never overwrite a name the client saved with the customer's own profile name
-              const contactResult = await db.query(
-                `INSERT INTO contacts (phone_number, name, user_id)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (phone_number)
-                 DO UPDATE SET
-                   name = CASE
-                     WHEN contacts.name IS NULL OR contacts.name IN ('', 'Unknown') OR contacts.name ~ '^Contact [0-9]{4}$'
-                     THEN COALESCE(EXCLUDED.name, contacts.name)
-                     ELSE contacts.name
-                   END,
-                   user_id = COALESCE(contacts.user_id, EXCLUDED.user_id)
-                 RETURNING id, phone_number, name, user_id`,
-                [from, contactName, tenantId]
-              );
-              const contact = contactResult.rows[0];
-
-              // Meta Marketing Opt-Out (STOP) & Opt-In (START) Detection
-              const cleanText = (messageBody || "").trim().toLowerCase();
-              const OPT_OUT_KEYWORDS = ["stop", "unsubscribe", "stop promotions", "stoppromotions", "opt out", "optout", "roko", "band karo"];
-              const OPT_IN_KEYWORDS = ["start", "unstop", "subscribe", "opt in", "optin", "chalu karo"];
-
-              if (OPT_OUT_KEYWORDS.includes(cleanText)) {
-                await db.query(
-                  "UPDATE contacts SET is_opted_out = TRUE, opted_out_at = NOW() WHERE id = $1",
-                  [contact.id]
-                );
-                console.log(`🛑 Contact ${from} requested Opt-Out (STOP). Marked as opted-out.`);
-              } else if (OPT_IN_KEYWORDS.includes(cleanText)) {
-                await db.query(
-                  "UPDATE contacts SET is_opted_out = FALSE, opted_out_at = NULL WHERE id = $1",
-                  [contact.id]
-                );
-                console.log(`✅ Contact ${from} requested Opt-In (START). Resumed.`);
-              }
-
-              // Save the message with receiver phone number details
-              const msgResult = await db.query(
-                `INSERT INTO messages (contact_id, direction, message_body, media_url, meta_message_id, status, timestamp, sender_phone_number_id, sender_phone_number, user_id, reply_to_meta_id)
-                 VALUES ($1, 'inbound', $2, $3, $4, 'delivered', to_timestamp($5::numeric), $6, $7, $8, $9)
-                 RETURNING *`,
-                [contact.id, messageBody, mediaUrl, wamid, timestamp, destPhoneId, destPhone, tenantId, message.context?.id || message.reaction?.message_id || null]
-              );
-
-              const savedMessage = msgResult.rows[0];
-
-              // Emit via Socket.IO with multi-tenant contact_user_id
-              const io = req.app.get("io");
-              if (io) {
-                invalidateDashboardCache();
-                emitToTenant(io, tenantId, "new_message", {
-                  id: savedMessage.id,
-                  contact_id: contact.id,
-                  contact_phone: contact.phone_number,
-                  contact_name: contact.name,
-                  contact_user_id: tenantId || contact.user_id,
-                  direction: "inbound",
-                  message_body: messageBody,
-                  media_url: mediaUrl,
-                  meta_message_id: wamid,
-                  reply_to_meta_id: savedMessage.reply_to_meta_id,
-                  status: "delivered",
-                  timestamp: savedMessage.timestamp,
-                });
-              }
+              const savedMessage = await saveIncoming(req.app.get("io"), {
+                from,
+                contactName,
+                messageId: wamid,
+                timestamp,
+                body: messageBody,
+                mediaUrl,
+                replyTo: message.context?.id || message.reaction?.message_id || null,
+                phoneId: destPhoneId,
+                phone: destPhone,
+                tenantId,
+              });
 
               console.log(`📥 Inbound ${message.type} message saved (${savedMessage.id})`);
             } catch (msgErr) {
@@ -307,102 +246,16 @@ router.post("/", async (req, res) => {
         if (value.statuses && value.statuses.length > 0) {
           for (const status of value.statuses) {
             try {
-              const metaMessageId = status.id;
-              const newStatus = status.status;
-              const recipientId = status.recipient_id;
-
-              if (!["sent", "delivered", "read", "failed"].includes(newStatus)) {
-                console.log(`⚠️ Unknown status "${newStatus}" for ${metaMessageId}, skipping`);
-                continue;
-              }
-
-              // Only upgrade status, never downgrade
-              // e.g., don't go from "read" back to "delivered"
-              const findMessage = () =>
-                db.query(
-                  `SELECT m.status, m.contact_id, m.campaign_id, COALESCE(m.user_id, cmp.user_id, c.user_id) AS owner_id
-                   FROM messages m
-                   LEFT JOIN campaigns cmp ON cmp.id = m.campaign_id
-                   LEFT JOIN contacts c ON c.id = m.contact_id
-                   WHERE m.meta_message_id = $1`,
-                  [metaMessageId]
-                );
-              let existing = await findMessage();
-              if (existing.rows.length === 0) {
-                // Meta can report a status before our own insert has finished
-                await new Promise((resolve) => setTimeout(resolve, 1500));
-                existing = await findMessage();
-              }
-
-              if (existing.rows.length === 0) {
-                console.log(`⚠️ No message found for wamid ${metaMessageId} (status: ${newStatus})`);
-                continue;
-              }
-
-              const currentStatus = existing.rows[0].status;
-              const currentPriority = STATUS_PRIORITY[currentStatus] ?? -1;
-              const newPriority = STATUS_PRIORITY[newStatus] ?? -1;
-
-              // Special case: "failed" always overrides
-              if (newStatus !== "failed" && newPriority <= currentPriority) {
-                console.log(`ℹ️ Skipping status downgrade: ${currentStatus} → ${newStatus} for ${metaMessageId}`);
-                continue;
-              }
-
-              // Extract error message if failed
-              let errorMsg = null;
-              if (newStatus === "failed" && status.errors && status.errors.length > 0) {
-                const errObj = status.errors[0];
-                const details = errObj.error_data?.details;
-                const baseMsg = errObj.message || errObj.title || "Unknown error";
-                errorMsg = details ? `${baseMsg} (${details})` : baseMsg;
-              }
-
-              await db.query(
-                `UPDATE messages SET status = $1, error_message = COALESCE($3, error_message) WHERE meta_message_id = $2`,
-                [newStatus, metaMessageId, errorMsg]
-              );
-
-              // Auto-refund message fund if message delivery failed at Meta
-              if (newStatus === "failed") {
-                try {
-                  const txCheck = await db.query(
-                    `SELECT wt.id, wt.user_id 
-                     FROM public.wallet_transactions wt
-                     JOIN public.messages m ON wt.message_id = m.id
-                     WHERE m.meta_message_id = $1 AND wt.type = 'debit' AND wt.status = 'completed'
-                     LIMIT 1`,
-                    [metaMessageId]
-                  );
-                  if (txCheck.rows.length > 0) {
-                    const { refundMessageFund } = require("./billing");
-                    await refundMessageFund(txCheck.rows[0].user_id, txCheck.rows[0].id, errorMsg || "Meta delivery failed");
-                    emitToTenant(req.app.get("io"), txCheck.rows[0].user_id, "wallet_updated", {
-                      user_id: txCheck.rows[0].user_id,
-                      type: "refund",
-                    });
-                    console.log(`💰 Auto-refunded wallet transaction for failed message ${metaMessageId}`);
-                  }
-                } catch (rErr) {
-                  console.warn("Notice: refund hook skipped:", rErr.message);
-                }
-              }
-
-              console.log(`📊 Status updated: ${currentStatus} → ${newStatus} for ${recipientId} (${metaMessageId})${errorMsg ? ` [${errorMsg}]` : ''}`);
-
-              // Emit via Socket.IO for real-time tick updates
-              const io = req.app.get("io");
-              if (io) {
-                invalidateDashboardCache();
-                emitToTenant(io, existing.rows[0].owner_id, "message_status", {
-                  meta_message_id: metaMessageId,
-                  contact_id: existing.rows[0].contact_id,
-                  campaign_id: existing.rows[0].campaign_id,
-                  status: newStatus,
-                  error_message: errorMsg,
-                  recipient: recipientId,
-                });
-              }
+              const failure = status.status === "failed" ? status.errors?.[0] : null;
+              const reason = failure && (failure.message || failure.title || "Unknown error");
+              const details = failure?.error_data?.details;
+              const changed = await applyStatus(req.app.get("io"), {
+                messageId: status.id,
+                status: status.status,
+                error: failure ? (details ? `${reason} (${details})` : reason) : null,
+                ref: isValidUuid(status.biz_opaque_callback_data) ? status.biz_opaque_callback_data : null,
+              });
+              if (changed) console.log(`📊 ${status.id} is now ${status.status}`);
             } catch (statusErr) {
               console.error("❌ Error processing individual status update:", statusErr);
             }

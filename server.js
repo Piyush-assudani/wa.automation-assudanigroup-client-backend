@@ -47,6 +47,8 @@ app.use((req, res, next) => {
     "Origin, X-Requested-With, Content-Type, Accept, Authorization, Range, x-client-id, x-channel-id, Idempotency-Key"
   );
   res.setHeader("Access-Control-Allow-Credentials", "true");
+  // Without this the browser asks for permission again before every single request
+  res.setHeader("Access-Control-Max-Age", "86400");
 
   // Security Headers
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -197,6 +199,8 @@ const usersRoutes = require("./routes/users");
 const billingRoutes = require("./routes/billing");
 const backupRoutes = require("./routes/backup");
 
+// Keys have their own limit, so a busy integration is never mistaken for an attack
+app.use("/api/v1", require("./routes/publicApi"));
 app.use("/api", apiLimiter);
 app.use("/api", apiRoutes);
 app.use("/api/auth", authLimiter, authRoutes);
@@ -208,6 +212,8 @@ app.use("/api/contacts", contactRoutes);
 app.use("/api/messages", messageRoutes);
 app.use("/api/chats", require("./routes/chats"));
 app.use("/api/campaigns", campaignRoutes);
+app.use("/api/web-whatsapp", require("./routes/webWhatsApp"));
+app.use("/api/api-keys", require("./routes/apiKeys"));
 app.use("/api/templates", templateRoutes);
 app.use("/api/media", mediaRoutes);
 app.use("/api/dashboard", dashboardRoutes);
@@ -285,6 +291,7 @@ app.use((err, req, res, next) => {
 const { initBullMQ } = require("./services/campaignProcessor");
 const { startCampaignScheduler } = require("./services/campaignScheduler");
 const { runRbacAndIndexMigration } = require("./db/migrate_rbac_and_indexes");
+const webWhatsApp = require("./services/webWhatsApp");
 const db = require("./db");
 
 /** The code relies on these columns, so requests are accepted only once they exist. */
@@ -308,6 +315,7 @@ prepareDatabase()
   .then(() => {
     initBullMQ(io);
     startCampaignScheduler(io);
+    webWhatsApp.startWebWhatsApp(io);
     server.listen(PORT, () => {
       console.log(`🚀 ${brand.name} API running on http://localhost:${PORT} (${process.env.NODE_ENV || "development"})`);
     });
@@ -316,8 +324,11 @@ prepareDatabase()
 
 const gracefulShutdown = (signal) => {
   console.log(`🛑 ${signal} received. Closing HTTP server & DB pool gracefully...`);
-  server.close(() => {
+  // Other servers may take over linked numbers at once, instead of after a minute
+  const released = webWhatsApp.stopWebWhatsApp().catch(() => {});
+  server.close(async () => {
     io.close();
+    await released;
     db.pool.end().catch(() => {}).finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10000).unref();
