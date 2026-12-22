@@ -275,7 +275,10 @@ const processInMemory = async (
     const campRes = await db.query("SELECT * FROM campaigns WHERE id = $1", [campaignId]);
     if (!campRes.rows[0]) return;
     campaign = campRes.rows[0];
-    if (!run.stop) await setStatus(campaign, io, "in_progress");
+    if (!run.stop) {
+      await db.query("UPDATE campaigns SET status = 'in_progress', scheduled_at = NULL WHERE id = $1", [campaign.id]);
+      emitToTenant(io, campaign.user_id, "campaign_status_changed", { campaignId: campaign.id, status: "in_progress" });
+    }
 
     const ctx = createSendContext(campaign, {
       templateName, languageCode, io, mediaId, mediaType, mediaUrl, config: customMetaConfig, senderPhoneId, senderPhone,

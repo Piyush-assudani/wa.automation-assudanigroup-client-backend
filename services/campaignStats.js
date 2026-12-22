@@ -71,9 +71,15 @@ const QUIET_MS = 2 * 60 * 1000;
 const liveState = (campaign, { active, lastTryAt, remaining }) => {
   if (active) return { status: campaign.status, is_running: true };
   if (!["in_progress", "processing"].includes(campaign.status)) return { status: campaign.status, is_running: false };
-  // Another server or a queue may be sending it, or it has only just started
-  const last = Math.max(...[campaign.created_at, campaign.scheduled_at, lastTryAt].map((t) => (t ? new Date(t).getTime() : 0)));
-  if (process.env.USE_REDIS === "true" || Date.now() - last < QUIET_MS) return { status: campaign.status, is_running: true };
+  // Only look at real past activity (a stale future scheduled_at must never keep a dead run showing "Sending")
+  const now = Date.now();
+  const last = Math.max(
+    ...[campaign.created_at, lastTryAt].map((t) => {
+      const ms = t ? new Date(t).getTime() : 0;
+      return ms <= now ? ms : 0;
+    })
+  );
+  if (process.env.USE_REDIS === "true" || (last > 0 && now - last < QUIET_MS)) return { status: campaign.status, is_running: true };
   return { status: remaining > 0 ? "paused" : "completed", is_running: false };
 };
 
