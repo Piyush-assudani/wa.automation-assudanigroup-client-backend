@@ -2,6 +2,27 @@ const express = require("express");
 const router = express.Router();
 const db = require("../db");
 const { authenticate, requireMasterAdmin } = require("../middleware/authMiddleware");
+const { isMasterAdmin, isValidUuid, getScopeUserId } = require("../services/tenancy");
+const { sendBackup, BACKUP_TYPES } = require("../services/dataBackup");
+
+/**
+ * GET /api/backup/zip/:type/:id
+ * One client, contact list, campaign, contact or file as a ZIP, to save before deleting it. Administrators only.
+ */
+router.get("/zip/:type/:id", authenticate, async (req, res) => {
+  const { type, id } = req.params;
+  const master = isMasterAdmin(req.user);
+  if (!master && (type === "client" || req.user.role !== "admin")) {
+    return res.status(403).json({ error: "Only an administrator can download this data." });
+  }
+  if (!BACKUP_TYPES.includes(type) || !isValidUuid(id)) return res.status(400).json({ error: "This cannot be downloaded." });
+  try {
+    await sendBackup(res, type, id, getScopeUserId(req));
+  } catch (err) {
+    if (!err.status) console.error("❌ Backup download error:", err.message);
+    res.status(err.status || 500).json({ error: err.status ? err.message : "The backup could not be made. Nothing was deleted." });
+  }
+});
 
 router.use(authenticate, requireMasterAdmin);
 

@@ -5,6 +5,8 @@ const db = require("../db");
 const { authenticate, requireMasterAdmin, requireAdmin, requireWorkspaceOwner, invalidateSession } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, isWebAllowed, MASTER_USERNAME } = require("../services/tenancy");
 const webWhatsApp = require("../services/webWhatsApp");
+const { isCampaignBusy } = require("../services/campaignProcessor");
+const { accountIds, countAccountData, deleteAccountData } = require("../services/accountData");
 const { emitToTenant, disconnectAccount } = require("../services/realtime");
 const brand = require("../config/brand");
 const { getAccountHealth } = require("../services/metaApi");
@@ -919,6 +921,16 @@ router.patch("/:id/billing-visibility", requireMasterAdmin, async (req, res) => 
  * DELETE /api/users/:id
  * Deletes a user (Master Admin only; cannot delete master admin)
  */
+/** GET /api/users/:id/data: what deleting this account would remove. */
+router.get("/:id/data", requireMasterAdmin, async (req, res) => {
+  try {
+    res.json(await countAccountData(req.params.id));
+  } catch (err) {
+    console.error("Count account data error:", err.message);
+    res.status(500).json({ error: "Could not count this client's data." });
+  }
+});
+
 router.delete("/:id", requireMasterAdmin, async (req, res) => {
   const { id } = req.params;
 
@@ -936,8 +948,9 @@ router.delete("/:id", requireMasterAdmin, async (req, res) => {
       return res.status(400).json({ error: "You cannot delete your own account." });
     }
 
-    // Deleting an account also deletes its wallet history and orphans everything it owns
-    const usage = await getAccountUsage(id);
+    // Data goes only when the person chose "Delete everything" in the dialog that lists it
+    const everything = req.query.everything === "1";
+    const usage = everything ? "" : await getAccountUsage(id);
     if (usage) {
       return res.status(409).json({
         error: `"${existing.rows[0].username}" still has data (${usage}). Suspend the account instead: login stops and nothing is lost.`,
@@ -945,12 +958,23 @@ router.delete("/:id", requireMasterAdmin, async (req, res) => {
       });
     }
 
-    await db.query("DELETE FROM public.users WHERE id = $1", [id]);
+    const ids = await accountIds(id);
+    const [campaigns, linked] = await Promise.all([
+      db.query("SELECT id, name FROM campaigns WHERE user_id = ANY($1::uuid[])", [ids]),
+      db.query("SELECT id FROM user_whatsapp_channels WHERE user_id = ANY($1::uuid[]) AND kind = 'web'", [ids]),
+    ]);
+    const sending = campaigns.rows.find((c) => isCampaignBusy(c.id));
+    if (sending) return res.status(409).json({ error: `The campaign "${sending.name}" is still sending. Pause it first, then delete.` });
+
+    await deleteAccountData(id);
+    // The phone must not keep a linked device that nobody can see any more
+    for (const channel of linked.rows) await webWhatsApp.logout(channel.id).catch((err) => console.warn("Unlink failed:", err.message));
     invalidateSession();
     disconnectAccount(req.app.get("io"), id);
 
     return res.json({ message: `User "${existing.rows[0].username}" successfully deleted.` });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error("Delete user error:", err);
     return res.status(500).json({ error: "Failed to delete user." });
   }

@@ -402,6 +402,72 @@ const login = async (username, password) => (await call(null, "POST", "/api/auth
     }
   }
 
+  // ---- save a client as a ZIP, then delete everything
+  {
+    const D = await addUser("client-d", "client", 40), D2 = await addUser("staff-d", "staff", 0, D);
+    const contact = async (phone, owner) => (await one("INSERT INTO contacts (phone_number,name,user_id) VALUES ($1,$2,$3) RETURNING id", [phone, `P ${phone}`, owner])).id;
+    const [own, shared, foreign, listed] = [await contact("919400000001", D), await contact("919400000002", D), await contact("919400000003", U.master), await contact("919400000004", D)];
+    const list = async (name, owner, ...people) => {
+      const id = (await one("INSERT INTO contact_lists (name,user_id) VALUES ($1,$2) RETURNING id", [name, owner])).id;
+      for (const c of people) await db.query("INSERT INTO contact_list_members VALUES ($1,$2)", [id, c]);
+      return id;
+    };
+    const dList = await list("D list", D, own, foreign), lent = await list("Lent list", D, listed);
+    const camp = async (owner, l, status) => (await one("INSERT INTO campaigns (name,template_name,contact_list_id,contact_list_ids,user_id,status) VALUES ('C','promo',$1::uuid,ARRAY[$1::uuid],$2,$3) RETURNING id", [l, owner, status])).id;
+    const dCamp = await camp(D, dList, "in_progress"), mCamp = await camp(U.master, lent, "paused");
+    const file = path.join(__dirname, "../uploads/zip-test.txt"), url = "http://localhost:5999/uploads/zip-test.txt";
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "photo ".repeat(500));
+    await db.query("INSERT INTO media_assets (original_name,media_url,user_id) VALUES ('a',$1,$2)", [url, D]);
+    await db.query("INSERT INTO wallet_transactions (user_id,type,amount,balance_after) VALUES ($1,'recharge',40,40)", [D]);
+    await db.query("INSERT INTO user_whatsapp_channels (user_id,channel_name,phone_number_id,access_token) VALUES ($1,'Shop','d-phone','secret-token-d')", [D]);
+    const msg = async (c, camp, user, dir, body, ago) => (await one("INSERT INTO messages (contact_id,campaign_id,user_id,direction,message_body,sender_phone_number_id,timestamp) VALUES ($1,$2,$3,$4,$5,'company-phone',NOW()-$6*INTERVAL '1 minute') RETURNING id", [c, camp, user, dir, body, ago])).id;
+    const gone = [await msg(own, dCamp, D, "outbound", "नमस्ते", 5), await msg(own, null, D, "inbound", "ok", 4), await msg(foreign, dCamp, D, "outbound", "to someone else's contact", 60), await msg(shared, null, D, "outbound", "from D", 60)];
+    const stay = [await msg(shared, mCamp, U.master, "outbound", "from master", 40), await msg(foreign, mCamp, U.master, "outbound", "from master", 40), await msg(foreign, null, D, "inbound", "reply to master, filed under D", 30)];
+
+    const zip = async (t, type, id) => {
+      const res = await fetch(`${API}/api/backup/zip/${type}/${id}`, { headers: { Authorization: `Bearer ${t}` } });
+      const body = Buffer.from(await res.arrayBuffer());
+      if (res.status !== 200) return { status: res.status };
+      const out = path.join(require("os").tmpdir(), `zip-test-${process.pid}.zip`);
+      fs.writeFileSync(out, body);
+      const run = (...a) => require("child_process").execFileSync("unzip", a, { maxBuffer: 1e9 });
+      run("-tq", out);
+      const raw = run("-p", out, "data.json").toString();
+      const got = { status: 200, raw, names: run("-Z1", out).toString().trim().split("\n"), data: JSON.parse(raw).data, sheets: require("xlsx").read(run("-p", out, "Data.xlsx")).SheetNames, file: () => run("-p", out, "media/zip-test.txt").toString() };
+      return got;
+    };
+    const z = await zip(T.master, "client", D);
+    check("client ZIP opens and is complete", z.status === 200 && z.names.join() === "Data.xlsx,data.json,media/zip-test.txt" && z.file() === "photo ".repeat(500) && z.data.contacts.length === 4 && z.data.messages.length === 4 && z.data.messages.some((m) => m.message_body === "नमस्ते") && z.data.wallet.length === 1 && z.data.account.length === 2 && z.sheets.includes("Messages"), [z.names, z.sheets, z.data?.messages, z.data?.contacts?.length]);
+    check("ZIP has no password or token", !/secret-token-d|\$2[aby]\$|password|access_token/.test(z.raw));
+    check("only the master downloads a client", (await zip(T.a, "client", U.a)).status === 403 && (await zip(T.staff, "campaign", mCamp)).status === 403 && (await zip(null, "client", D)).status === 401);
+    await db.query("UPDATE users SET role='admin' WHERE id=$1", [U.a]);
+    await db.query("UPDATE users SET status=status WHERE id=$1", [U.a]);
+    const adminA = (await login("client-a", "password-1")).data.token;
+    check("an admin login cannot download another client's data", [404, 403].includes((await zip(adminA, "campaign", mCamp)).status) && [404, 403].includes((await zip(adminA, "list", dList)).status) && [404, 403].includes((await zip(adminA, "contact", own)).status));
+    await db.query("UPDATE users SET role='client' WHERE id=$1", [U.a]);
+    const parts = [await zip(T.master, "campaign", dCamp), await zip(T.master, "list", dList), await zip(T.master, "contact", own)];
+    check("campaign, list and contact ZIPs", parts.every((x) => x.status === 200) && parts[0].data.messages.length === 2 && parts[1].data.contacts.length === 2 && parts[2].data.messages.length === 2, parts.map((x) => x.data));
+
+    r = await call(T.master, "GET", `/api/users/${D}/data`);
+    check("dialog counts what goes", r.data.contacts === 1 && r.data.messages === 4 && r.data.lists === 1 && r.data.campaigns === 1 && r.data.team_logins === 1 && r.data.kept_contacts === 2, r);
+    check("only the master deletes a client", (await call(T.a, "DELETE", `/api/users/${D}?everything=1`)).status === 403);
+    r = await call(T.master, "DELETE", `/api/users/${D}?everything=1`);
+    check("a sending campaign blocks the delete", r.status === 409 && /still sending/.test(r.data.error) && (await num("SELECT COUNT(*) FROM messages WHERE id = ANY($1)", [gone])) === 4, r);
+    // cut off by a restart: still "in progress", but silent for longer than ten minutes
+    await db.query("UPDATE messages SET timestamp = timestamp - INTERVAL '20 minutes' WHERE contact_id=$1", [own]);
+    const others = () => one("SELECT (SELECT COUNT(*) FROM contacts WHERE user_id <> ALL($1))::int c, (SELECT COUNT(*) FROM messages)::int m, (SELECT COUNT(*) FROM campaigns)::int k, (SELECT COUNT(*) FROM users)::int u, (SELECT COUNT(*) FROM wallet_transactions)::int w", [[D, D2]]);
+    const was = await others();
+    r = await call(T.master, "DELETE", `/api/users/${D}?everything=1`);
+    const now = await others();
+    check("delete everything", r.status === 200 && now.u === was.u - 2 && now.m === was.m - 4 && now.k === was.k - 1 && now.w === was.w - 1 && now.c === was.c + 2 && (await num("SELECT COUNT(*) FROM messages WHERE id = ANY($1)", [gone])) === 0 && !fs.existsSync(file), { r, was, now });
+    check("other accounts keep their contacts, campaign, list and replies",
+      (await num("SELECT COUNT(*) FROM messages WHERE id = ANY($1) AND user_id = $2", [stay, U.master])) === 3
+      && (await num("SELECT COUNT(*) FROM contacts WHERE id = ANY($1) AND user_id = $2", [[shared, foreign, listed], U.master])) === 3
+      && (await one("SELECT contact_list_id FROM campaigns WHERE id=$1", [mCamp])).contact_list_id === lent
+      && (await num("SELECT COUNT(*) FROM contact_list_members WHERE list_id=$1", [lent])) === 1);
+    check("the master account cannot be deleted", (await call(T.master, "DELETE", `/api/users/${U.master}?everything=1`)).status === 400);
+  }
+
   const drift = await db.query(`SELECT u.username, u.wallet_balance::float w, t.balance_after::float l FROM users u JOIN LATERAL (SELECT balance_after FROM wallet_transactions WHERE user_id=u.id ORDER BY created_at DESC LIMIT 1) t ON true WHERE u.id=$1`, [U.a]);
   check("wallet matches its ledger", Math.abs(drift.rows[0].w - drift.rows[0].l) < 0.0001, drift.rows);
 
