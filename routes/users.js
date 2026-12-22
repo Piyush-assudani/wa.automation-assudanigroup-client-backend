@@ -269,7 +269,8 @@ router.get("/channels", async (req, res) => {
       [effectiveUserId]
     );
     // Linked numbers come separately: they have no templates and never act as the official default
-    const linkedRes = (await isWebAllowed(db, effectiveUserId))
+    const webAllowed = await isWebAllowed(db, effectiveUserId);
+    const linkedRes = webAllowed
       ? await db.query(
           `SELECT id, channel_name, display_phone_number, verified_name FROM public.user_whatsapp_channels
            WHERE user_id = $1 AND kind = 'web' AND display_phone_number IS NOT NULL ORDER BY created_at`,
@@ -297,6 +298,7 @@ router.get("/channels", async (req, res) => {
     return res.json({
       channels: channelsRes.rows,
       web_channels: linkedRes.rows.map((c) => ({ ...c, kind: "web", connected: webWhatsApp.isConnected(c.id) })),
+      web_allowed: webAllowed,
       company: companyConfig,
       active_mode: user?.whatsapp_mode || "company",
     });

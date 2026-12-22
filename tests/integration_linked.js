@@ -104,6 +104,7 @@ const call = async (token, method, url, body, headers = {}) => {
   check("one line per person", rows.length === 6 && rows.find((x) => x.phone_number === P[2]).tries === 2 && rows.find((x) => x.phone_number === P[2]).status === "sent", rows);
   let item = (await call(T.a, "GET", "/api/campaigns")).data.find((c) => c.id === camp);
   check("list agrees with the report", Number(item.total_messages) === 6 && Number(item.total_reached) === 3 && Number(item.total_failed) === 3 && Number(item.waiting_count) === 1 && Number(item.remaining_count) === 0, item);
+  check("list says when the limited person can be tried", item.waiting_until && new Date(item.waiting_until).getTime() === new Date(d.waiting_until).getTime(), [item.waiting_until, d.waiting_until]);
   check("list says what can happen to the failed", Number(item.retryable_failed_count) === 0 && Number(item.never_attempted_count) === 0 && item.is_running === false, item);
 
   // A restart leaves "in_progress" behind although nothing is being sent
@@ -308,6 +309,32 @@ const call = async (token, method, url, body, headers = {}) => {
   await call(T.master, "POST", `/api/web-whatsapp/${webM}/connect`, {}); await wait(150);
   check("two servers never open the same login", fake.sockets.length === n);
   await db.query("UPDATE whatsapp_web_sessions SET lease_owner=NULL WHERE channel_id=$1", [webM]);
+
+  // =============== open windows in the chat list
+  const inbound = (phone, id, sender, hours) => db.query(
+    `INSERT INTO messages(contact_id,user_id,direction,message_body,status,meta_message_id,sender_phone_number_id,timestamp)
+     SELECT id,$2,'inbound','hi','read',$3,$4,NOW()-$5*INTERVAL '1 hour' FROM contacts WHERE phone_number=$1`, [phone, U.a, id, sender, hours]);
+  await inbound("919200000011", "win.1", "company-phone", 2);
+  await inbound("919200000012", "win.2", phoneA, 1);
+  await inbound("919200000001", "win.3", "company-phone", 30);
+  const openChats = (await call(T.a, "GET", "/api/chats?filter=open&limit=100")).data.chats;
+  const has = (phone) => openChats.find((c) => c.phone_number === phone);
+  check("open window is listed with its start", has("919200000011")?.window_from, openChats);
+  check("linked and old messages do not open a window", !has("919200000012") && !has("919200000001"), openChats.map((c) => c.phone_number));
+  check("channels say whether linking is allowed", (await call(T.master, "GET", "/api/users/channels")).data.web_allowed === true);
+  await db.query("DELETE FROM messages WHERE meta_message_id LIKE 'win.%'");
+
+  // client B saves the company number as their own: replies still belong to whoever wrote to the person
+  await db.query("INSERT INTO user_whatsapp_channels(user_id,channel_name,phone_number_id,access_token,kind) VALUES($1,'same number','company-phone','t','meta')", [U.b]);
+  await db.query("INSERT INTO messages(contact_id,user_id,direction,message_body,status,meta_message_id,timestamp) SELECT id,$2,'outbound','offer','delivered','mix.out',NOW() FROM contacts WHERE phone_number=$1", ["919200000011", U.a]);
+  const text = (from, id) => hook({ contacts: [{ wa_id: from, profile: { name: "N" } }], messages: [{ from, id, timestamp: String(Math.floor(Date.now() / 1000)), type: "text", text: { body: "hi" } }] });
+  await text("919200000011", "mix.1"); await text("919777000001", "mix.2");
+  await savedId("mix.1"); await savedId("mix.2");
+  const ownerOf = async (id) => (await one("SELECT user_id FROM messages WHERE meta_message_id=$1", [id])).user_id;
+  check("a reply goes to the workspace that wrote, not to the client sharing the number", (await ownerOf("mix.1")) === U.a);
+  check("a stranger on that number goes to the client who saved it", (await ownerOf("mix.2")) === U.b);
+  await db.query("DELETE FROM messages WHERE meta_message_id LIKE 'mix.%'");
+  await db.query("DELETE FROM user_whatsapp_channels WHERE phone_number_id='company-phone'");
 
   // =============== API keys
   check("clients cannot reach API keys", (await call(T.a, "GET", "/api/api-keys")).status === 403 && (await call(T.a, "POST", "/api/api-keys", { name: "x", user_id: U.a, sender: "company" })).status === 403);

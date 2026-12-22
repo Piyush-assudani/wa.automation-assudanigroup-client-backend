@@ -125,11 +125,15 @@ const requireWorkspaceOwner = (req, res, next) => {
   next();
 };
 
+const companyToken = (phoneId) =>
+  phoneId && String(phoneId).trim() === (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim() ? (process.env.META_ACCESS_TOKEN || "").trim() : "";
+
 const channelToConfig = (c) => ({
   kind: "meta",
   channelId: c.id,
   phoneId: c.phone_number_id.trim(),
-  token: c.access_token.trim(),
+  // The company number may be saved here too, with a token that has expired since; the server's own one is current
+  token: companyToken(c.phone_number_id) || c.access_token.trim(),
   wabaId: c.waba_id ? c.waba_id.trim() : null,
   displayPhone: c.display_phone_number,
   verifiedName: c.verified_name || c.channel_name,

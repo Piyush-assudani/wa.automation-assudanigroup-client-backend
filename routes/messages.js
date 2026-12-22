@@ -14,6 +14,7 @@ const {
 } = require("../services/tenancy");
 const { emitToTenant } = require("../services/realtime");
 const { deliverMessage } = require("../services/outbound");
+const { getIdempotentResponse, saveIdempotentResponse } = require("../services/idempotency");
 const { supersededSql } = require("../services/campaignStats");
 const webWhatsApp = require("../services/webWhatsApp");
 const { invalidateDashboardCache } = require("./dashboard");
@@ -184,14 +185,31 @@ const resolveReplyConfig = async (req, ownerId, lastInbound, { template = false 
   return getTenantMetaConfig(ownerId);
 };
 
+const sendingNow = new Map(); // key -> promise of the answer
+
 const deliver = async (req, res, message) => {
-  const result = await deliverMessage(req.app.get("io"), {
-    ...message,
-    contact: req.contact,
-    // A master admin with no client selected is not billed; everyone else pays from their workspace wallet
-    payerId: getOwnerUserId(req),
-    clientRef: clientRef(req),
-  });
+  const send = () =>
+    deliverMessage(req.app.get("io"), {
+      ...message,
+      contact: req.contact,
+      // A master admin with no client selected is not billed; everyone else pays from their workspace wallet
+      payerId: getOwnerUserId(req),
+      clientRef: clientRef(req),
+    });
+
+  // The browser repeats a send whose answer got lost, with the same reference: the customer must get it once
+  const ref = clientRef(req);
+  const key = ref && `chat:${req.user.id}:${req.contact.id}:${ref}`;
+  const route = "/api/messages";
+  const sendOnce = async () => {
+    const earlier = await getIdempotentResponse(key, req.user.id, route);
+    if (earlier) return earlier;
+    const answer = await send();
+    if (answer.status === 201) await saveIdempotentResponse(key, req.user.id, route, answer.status, answer.body);
+    return answer;
+  };
+  if (key && !sendingNow.has(key)) sendingNow.set(key, sendOnce().finally(() => sendingNow.delete(key)));
+  const result = await (key ? sendingNow.get(key) : send());
   return res.status(result.status).json(result.body);
 };
 
@@ -381,7 +399,7 @@ router.post("/:contactId/template", async (req, res) => {
         const attempt = (cfg) => sendTemplateMessage(contact.phone_number, templateName, language_code, components, cfg);
         const first = await attempt(primary);
         const missing = !first.success && /does not exist|132001/.test(first.error || "");
-        if (!missing || explicit) return first;
+        if (!missing) return first;
 
         // The template may be approved on another of this workspace's numbers
         const others = await db.query(

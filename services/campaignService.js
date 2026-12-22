@@ -39,6 +39,12 @@ const waitingSql = (c, ct) => `EXISTS (
     AND ${cappedSql("wm")} AND wm.timestamp > NOW() - ${CAP_WAIT}
 )`;
 
+/** SQL aggregate over the audience `ct` of campaign `c`: when the first waiting person may be tried again. */
+const waitingUntilSql = (c, ct) => `(MIN((
+  SELECT MAX(wu.timestamp) FROM public.messages wu
+  WHERE wu.campaign_id = ${c}.id AND wu.contact_id = ${ct}.id AND wu.status = 'failed' AND ${cappedSql("wu")}
+)) FILTER (WHERE ${waitingSql(c, ct)} AND ${remainingSql(c, ct, { ignoreWait: true })}) + ${CAP_WAIT})`;
+
 /** SQL condition: `ct` got this same message through another campaign after failing here (older "Retry" campaigns). */
 const gotItLaterSql = (c, ct) => `EXISTS (
   SELECT 1 FROM public.messages fm
@@ -110,6 +116,7 @@ const getAudienceCounts = async (campaignId) => {
             COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int AS remaining,
             COUNT(*) FILTER (WHERE ${remainingSql("c", "ct", { includeFailed: false })})::int AS never_attempted,
             COUNT(*) FILTER (WHERE ${waitingSql("c", "ct")} AND ${remainingSql("c", "ct", { ignoreWait: true })})::int AS waiting,
+            ${waitingUntilSql("c", "ct")} AS waiting_until,
             COUNT(*) FILTER (WHERE EXISTS (
               SELECT 1 FROM campaign_claims k WHERE k.campaign_id = c.id AND k.contact_id = ct.id
                 AND (k.state = 'unknown' OR (k.state = 'sending' AND k.claimed_at < NOW() - INTERVAL '2 minutes'))
@@ -122,19 +129,7 @@ const getAudienceCounts = async (campaignId) => {
      WHERE c.id = $1`,
     [campaignId]
   );
-  const counts = result.rows[0] || { total: 0, remaining: 0, never_attempted: 0, waiting: 0, unconfirmed: 0 };
-  if (counts.waiting > 0) {
-    const next = await db.query(
-      `SELECT MIN(last) + ${CAP_WAIT} AS at FROM (
-         SELECT MAX(m.timestamp) AS last FROM messages m
-         WHERE m.campaign_id = $1 AND m.status = 'failed' AND ${cappedSql("m")} AND m.timestamp > NOW() - ${CAP_WAIT}
-         GROUP BY m.contact_id
-       ) t`,
-      [campaignId]
-    );
-    counts.waiting_until = next.rows[0].at;
-  }
-  return counts;
+  return result.rows[0] || { total: 0, remaining: 0, never_attempted: 0, waiting: 0, waiting_until: null, unconfirmed: 0 };
 };
 
 const countRemainingContacts = async (campaignId) => (await fetchRemainingContacts(campaignId)).length;
@@ -255,6 +250,7 @@ module.exports = {
   countRemainingContacts,
   getAudienceCounts,
   waitingSql,
+  waitingUntilSql,
   inspectTemplate,
   buildMessages,
   resolveSender,

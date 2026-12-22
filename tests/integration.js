@@ -159,10 +159,17 @@ const login = async (username, password) => (await call(null, "POST", "/api/auth
   let w = await wallet(U.a);
   meta.failFor.set("919000000002", { message: "boom", code: 100 });
   r = await call(T.a, "POST", `/api/messages/${C.a2}/template`, { template_name: "promo" });
-  check("failed send reports 502 and refunds", r.status === 502 && (await wallet(U.a)) === w, { r, now: await wallet(U.a), w });
+  check("failed send says why and refunds", r.status === 422 && r.data.details === "boom" && (await wallet(U.a)) === w, { r, now: await wallet(U.a), w });
   meta.failFor.clear();
   r = await call(T.staff, "POST", `/api/messages/${C.a2}/template`, { template_name: "promo" });
   check("staff template is charged to the parent wallet", r.status === 201 && (await wallet(U.a)) < w, r);
+  const n0 = meta.sent.length;
+  const paid = await wallet(U.a);
+  const again = () => call(T.a, "POST", `/api/messages/${C.a2}/template`, { template_name: "promo", client_ref: "lost-1" });
+  const repeats = [...(await Promise.all([again(), again()])), await again()];
+  check("a repeated send goes out once", repeats.every((x) => x.status === 201 && x.data.id === repeats[0].data.id) && meta.sent.length === n0 + 1, repeats);
+  meta.sent.pop();
+  await db.query("UPDATE users SET wallet_balance=$2 WHERE id=$1", [U.a, paid]);
   const charged = await wallet(U.a);
   await status(r.data.meta_message_id, "failed", [{ code: 131026, title: "Message undeliverable" }]);
   check("delivery failure is refunded", await until(async () => (await wallet(U.a)) > charged, 4000), { charged, now: await wallet(U.a) });
@@ -303,6 +310,11 @@ const login = async (username, password) => (await call(null, "POST", "/api/auth
   r = await call(T.a, "POST", `/api/messages/${C.a2}/template`, { template_name: "promo", channel_id: (await one("SELECT id FROM user_whatsapp_channels")).id });
   check("A cannot send from B's number", r.status === 400, r);
   r = await call(T.b, "GET", "/api/users/channels"); check("channel list hides tokens", r.status === 200 && !JSON.stringify(r.data).includes("b-token"), r);
+  // the company number saved by a client with an old token
+  await db.query("INSERT INTO user_whatsapp_channels(user_id,channel_name,phone_number_id,access_token,kind) VALUES($1,'same','company-phone','old-token','meta')", [U.b]);
+  r = await call(T.b, "POST", `/api/messages/${newC}/template`, { template_name: "promo", channel_id: (await one("SELECT id FROM user_whatsapp_channels WHERE channel_name='same'")).id });
+  check("company number never uses an old saved token", r.status === 201 && meta.sent.at(-1).phoneId === "company-phone" && meta.sent.at(-1).token === "Bearer company-token", meta.sent.at(-1));
+  await db.query("DELETE FROM user_whatsapp_channels WHERE channel_name='same'");
   const chId = (await one("SELECT id FROM user_whatsapp_channels")).id;
   r = await call(T.b, "DELETE", `/api/users/channels/${chId}`);
   check("removing the only number goes back to company", r.status === 200 && (await one("SELECT whatsapp_mode FROM users WHERE id=$1", [U.b])).whatsapp_mode === "company", r);

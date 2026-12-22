@@ -62,7 +62,7 @@ router.get("/", async (req, res) => {
       where.push("s.last_in IS NOT NULL");
     }
     if (filter === "unread") where.push("s.unread > 0");
-    if (filter === "open") where.push("s.last_in > NOW() - INTERVAL '24 hours'");
+    if (filter === "open") where.push("s.window_from > NOW() - INTERVAL '24 hours'");
 
     if (q) {
       const text = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
@@ -77,13 +77,15 @@ router.get("/", async (req, res) => {
       `WITH s AS (
          SELECT m.contact_id, MAX(m.timestamp) AS last_at,
                 MAX(m.timestamp) FILTER (WHERE m.direction = 'inbound') AS last_in,
+                -- only a message to an official number opens the 24-hour window
+                MAX(m.timestamp) FILTER (WHERE m.direction = 'inbound' AND COALESCE(m.sender_phone_number_id, '') NOT LIKE 'web:%') AS window_from,
                 COUNT(*) FILTER (WHERE m.direction = 'inbound' AND m.status IS DISTINCT FROM 'read')::int AS unread
          FROM messages m
          WHERE TRUE ${visible("m")}
          GROUP BY m.contact_id
        ), page AS (
          SELECT c.id, c.phone_number, c.name, c.city, c.created_at, c.user_id, c.is_opted_out,
-                s.last_at, s.last_in, COALESCE(s.unread, 0) AS unread_count, p.contact_id IS NOT NULL AS pinned
+                s.last_at, s.last_in, s.window_from, COALESCE(s.unread, 0) AS unread_count, p.contact_id IS NOT NULL AS pinned
          FROM contacts c
          LEFT JOIN s ON s.contact_id = c.id
          LEFT JOIN chat_pins p ON p.contact_id = c.id AND p.user_id = ${pinOwner}
@@ -92,7 +94,7 @@ router.get("/", async (req, res) => {
          LIMIT ${limit + 1} OFFSET ${offset}
        )
        SELECT page.id, page.phone_number, page.name, page.city, page.created_at, page.user_id, page.is_opted_out,
-              page.unread_count, page.pinned, page.last_at AS last_message_time, page.last_in AS last_inbound_time,
+              page.unread_count, page.pinned, page.last_at AS last_message_time, page.last_in AS last_inbound_time, page.window_from,
               CASE WHEN LOWER(u.username) = '${MASTER_USERNAME}' THEN NULL ELSE u.username END AS client_owner_name,
               lm.message_body AS last_message, lm.direction AS last_message_direction,
               lm.status AS last_message_status, lm.meta_message_id AS last_meta_message_id

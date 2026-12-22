@@ -48,7 +48,8 @@ const deliverMessage = async (io, {
       emitToTenant(io, payerId, "wallet_updated", { user_id: payerId, type: "refund" });
     }
     return {
-      status: result.offline ? 409 : 502,
+      // Never 502 or 504: Cloudflare swaps those answers for its own page and the real reason is lost
+      status: result.offline ? 409 : 422,
       body: {
         error: result.offline ? result.error : isWeb ? "WhatsApp did not accept the message." : "Failed to send message via Meta API",
         details: result.error,

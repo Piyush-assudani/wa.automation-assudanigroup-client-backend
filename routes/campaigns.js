@@ -18,7 +18,7 @@ const {
 const {
   listIdsSql,
   remainingSql,
-  waitingSql,
+  waitingSql, waitingUntilSql,
   getAudienceCounts,
   messagedElsewhereSql,
   fetchRemainingContacts,
@@ -227,7 +227,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         });
       }
       if (!isWeb) mediaId = await uploadMediaToMeta(req.file.path, req.file.mimetype, sender.config);
-      if (!mediaId && !isWeb) return res.status(502).json({ error: "Failed to upload media to WhatsApp Meta API." });
+      if (!mediaId && !isWeb) return res.status(422).json({ error: "Failed to upload media to WhatsApp Meta API." });
       try {
         mediaUrl = await uploadFileToServer(req.file.path, "campaigns", mediaType);
         await db.query(
@@ -331,6 +331,7 @@ router.get("/", async (req, res) => {
         COALESCE(ms.total_tries, 0) as total_tries,
         COALESCE(aud.total_recipients, 0) as total_recipients,
         COALESCE(aud.waiting_count, 0) as waiting_count,
+        aud.waiting_until,
         COALESCE(aud.remaining_count, 0) as remaining_count,
         COALESCE(aud.never_attempted_count, 0) as never_attempted_count,
         COALESCE(aud.remaining_count - aud.never_attempted_count, 0) as retryable_failed_count,
@@ -343,7 +344,8 @@ router.get("/", async (req, res) => {
           COUNT(*) as total_recipients,
           COUNT(*) FILTER (WHERE ${remainingSql("c", "ct")})::int as remaining_count,
           COUNT(*) FILTER (WHERE ${remainingSql("c", "ct", { includeFailed: false })})::int as never_attempted_count,
-          COUNT(*) FILTER (WHERE ${waitingSql("c", "ct")} AND ${remainingSql("c", "ct", { ignoreWait: true })})::int as waiting_count
+          COUNT(*) FILTER (WHERE ${waitingSql("c", "ct")} AND ${remainingSql("c", "ct", { ignoreWait: true })})::int as waiting_count,
+          ${waitingUntilSql("c", "ct")} as waiting_until
         FROM public.contacts ct
         WHERE ct.id IN (
           SELECT clm.contact_id FROM public.contact_list_members clm WHERE clm.list_id = ANY(${listIdsSql("c")})
@@ -357,7 +359,7 @@ router.get("/", async (req, res) => {
     res.json(
       result.rows.map((c) => ({
         ...c,
-        ...liveState(c, { active: isCampaignActive(c.id), lastTryAt: c.last_try_at, remaining: c.remaining_count }),
+        ...liveState(c, { active: isCampaignActive(c.id), lastTryAt: c.last_try_at, remaining: c.never_attempted_count }),
         media_url: publicUrl(c.media_url),
       }))
     );
@@ -399,7 +401,7 @@ router.get("/:id", async (req, res) => {
     res.json({
       ...campaign,
       media_url: publicUrl(campaign.media_url),
-      ...liveState(campaign, { active: isCampaignActive(campaign.id), lastTryAt: totals.rows[0].last_try_at, remaining: counts.remaining }),
+      ...liveState(campaign, { active: isCampaignActive(campaign.id), lastTryAt: totals.rows[0].last_try_at, remaining: counts.never_attempted }),
       stats: stats.rows,
       ...replies.rows[0],
       sender_breakdown: senders.rows,
@@ -538,7 +540,7 @@ const startRound = async (req, { onlyContacts = null, includeFailed = true, batc
     try {
       template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
     } catch (e) {
-      return { status: 502, body: { error: `Could not read the template from Meta: ${e.message}` } };
+      return { status: 422, body: { error: `Could not read the template from Meta: ${e.message}` } };
     }
     const category = template.category || campaign.template_category || "marketing";
     const walletError = await checkWallet(campaign.user_id, batch.length, category);

@@ -23,10 +23,10 @@ const hasValidSignature = (req) => {
 
 /**
  * Credentials and possible owners of the number a customer wrote to.
- * An empty owner list means it is the shared company number.
+ * `shared` means several workspaces send from it: the company number, even when a client has also saved it as their own.
  */
 const resolveReceiver = async (phoneId) => {
-  if (!phoneId) return { owners: [], config: null };
+  if (!phoneId) return { owners: [], shared: true, config: null };
   const result = await db.query(
     `SELECT user_id, phone_number_id, access_token FROM public.user_whatsapp_channels WHERE phone_number_id = $1 AND kind = 'meta'
      UNION ALL
@@ -36,13 +36,16 @@ const resolveReceiver = async (phoneId) => {
   );
   return {
     owners: [...new Set(result.rows.map((r) => r.user_id))],
-    config: result.rows[0] ? { phoneId, token: result.rows[0].access_token.trim() } : null,
+    shared: phoneId === process.env.WHATSAPP_PHONE_NUMBER_ID,
+    // For the company number the server's own token is the current one
+    config: result.rows[0] && phoneId !== process.env.WHATSAPP_PHONE_NUMBER_ID ? { phoneId, token: result.rows[0].access_token.trim() } : null,
   };
 };
 
 /** Decides which workspace an inbound message belongs to. */
-const resolveTenant = async (phone, contact, owners) => {
-  if (owners.length === 1) return owners[0];
+const resolveTenant = async (contact, { owners: numberOwners, shared }) => {
+  if (numberOwners.length === 1 && !shared) return numberOwners[0];
+  const owners = shared ? [] : numberOwners;
   const allowed = (id) => id && (owners.length === 0 || owners.includes(id));
 
   // Shared number: whoever messaged this person last is who they are replying to
@@ -69,7 +72,7 @@ const resolveTenant = async (phone, contact, owners) => {
     );
     if (list.rows[0]) return list.rows[0].user_id;
   }
-  return owners[0] || null;
+  return numberOwners[0] || null;
 };
 
 
@@ -218,7 +221,7 @@ router.post("/", async (req, res) => {
                 "SELECT id, name, user_id FROM contacts WHERE phone_number = $1",
                 [from]
               );
-              const tenantId = await resolveTenant(from, existingContact.rows[0], receiver.owners);
+              const tenantId = await resolveTenant(existingContact.rows[0], receiver);
 
               const savedMessage = await saveIncoming(req.app.get("io"), {
                 from,
