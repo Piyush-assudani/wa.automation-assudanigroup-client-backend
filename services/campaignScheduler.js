@@ -116,8 +116,7 @@ const startCampaignScheduler = (io) => {
             senderPhone
           );
 
-          await db.query("UPDATE public.campaigns SET status = 'completed' WHERE id = $1", [campaign.id]);
-          console.log(`✅ Scheduled campaign "${campaign.name}" dispatched successfully!`);
+          console.log(`✅ Scheduled campaign "${campaign.name}" queued for dispatch!`);
         } catch (dispatchErr) {
           console.error(`❌ Failed dispatching scheduled campaign ${campaign.id}:`, dispatchErr);
           await db.query("UPDATE public.campaigns SET status = 'failed' WHERE id = $1", [campaign.id]);

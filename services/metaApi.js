@@ -90,6 +90,8 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
     return {
       success: false,
       error: detailedError,
+      errorCode: metaErr?.code || null,
+      errorSubcode: metaErr?.error_subcode || null,
     };
   }
 };

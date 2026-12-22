@@ -168,21 +168,53 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     }
 
     // Fetch distinct members across all chosen contact lists
+    const rawSkip = req.body.skip_already_sent;
+    const skipAlreadySent =
+      rawSkip === undefined || rawSkip === null
+        ? false
+        : String(rawSkip).toLowerCase() === "true" || rawSkip === "1";
+
+    const rawBatchSize = parseInt(req.body.batch_size, 10);
+    const batchSize = Number.isFinite(rawBatchSize) && rawBatchSize > 0 ? rawBatchSize : null;
+
+    const rawMaxFailures = parseInt(req.body.max_consecutive_failures, 10);
+    const maxConsecutiveFailures =
+      Number.isFinite(rawMaxFailures) && rawMaxFailures > 0 ? rawMaxFailures : 3;
+
     const membersResult = await db.query(
-      `SELECT DISTINCT c.id, c.phone_number, c.name, c.city
+      `SELECT DISTINCT c.id, c.phone_number, c.name, c.city, COALESCE(c.is_opted_out, false) AS is_opted_out
        FROM contact_list_members clm
        JOIN contacts c ON clm.contact_id = c.id
-       WHERE clm.list_id = ANY($1::uuid[])`,
+       WHERE clm.list_id = ANY($1::uuid[])
+         AND COALESCE(c.is_opted_out, false) = false
+         ${
+           skipAlreadySent
+             ? `AND NOT EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.contact_id = c.id
+                    AND m.direction = 'outbound'
+                    AND m.status IN ('sent', 'delivered', 'read')
+                )`
+             : ""
+         }
+       ORDER BY c.id ASC`,
       [parsedListIds]
     );
 
     if (membersResult.rows.length === 0) {
-      return res.status(400).json({ error: "Selected contact lists have no recipients or are empty." });
+      return res.status(400).json({
+        error: skipAlreadySent
+          ? "All contacts in the selected list(s) have already received a message or opted out."
+          : "Selected contact lists have no eligible recipients or are empty.",
+      });
     }
+
+    const totalEligibleCount = membersResult.rows.length;
+    const targetMembers = batchSize ? membersResult.rows.slice(0, batchSize) : membersResult.rows;
 
     // META POLICY & HEALTH GUARDRAILS
     const { validateCampaignGuardrails, validateMetaContent } = require("../services/metaPolicyGuard");
-    const guardCheck = validateCampaignGuardrails(membersResult.rows.length);
+    const guardCheck = validateCampaignGuardrails(targetMembers.length);
     if (!guardCheck.allowed) {
       return res.status(400).json({ error: guardCheck.error });
     }
@@ -195,7 +227,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     const effectiveUserId = req.targetUserId || req.user?.id || null;
 
     // WALLET BALANCE ENFORCEMENT
-    // Ensure client cannot send even one more message than their funded balance
+    // Ensure client has enough balance for at least this batch (and auto-pause guards exact deduction mid-run)
     if (effectiveUserId) {
       const userRes = await db.query(
         "SELECT wallet_balance FROM public.users WHERE id = $1",
@@ -203,20 +235,22 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
       );
       const balance = parseFloat(userRes.rows[0]?.wallet_balance || 0);
       const marketingRate = RATES.marketing || 1.0148;
-      const requiredCost = Math.round(membersResult.rows.length * marketingRate * 10000) / 10000;
+      const requiredCost = Math.round(targetMembers.length * marketingRate * 10000) / 10000;
+      const maxAffordable = Math.floor(balance / marketingRate);
 
       if (balance < requiredCost) {
         return res.status(402).json({
-          error: `Insufficient wallet balance. This campaign has ${membersResult.rows.length} recipients requiring ₹${requiredCost.toFixed(2)} (at ₹${marketingRate}/marketing message), but your available balance is ₹${balance.toFixed(2)}. Please recharge your wallet before launching.`,
+          error: `Insufficient wallet balance. This batch has ${targetMembers.length} recipient(s) requiring ₹${requiredCost.toFixed(2)} (at ₹${marketingRate}/marketing message), but your available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can send up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet before launching."}`,
           required: requiredCost,
           balance,
+          max_affordable: maxAffordable,
         });
       }
     }
 
     const { scheduled_at, sender_channel_id } = req.body;
     const isScheduled = scheduled_at && new Date(scheduled_at) > new Date();
-    const initialStatus = isScheduled ? "scheduled" : "completed";
+    const initialStatus = isScheduled ? "scheduled" : "in_progress";
 
     // Resolve Sender Channel & Meta API Configuration
     let senderConfig = null;
@@ -293,7 +327,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     );
     const campaign = campaignResult.rows[0];
 
-    const messages = membersResult.rows.map((member) => {
+    const messages = targetMembers.map((member) => {
       const bodyParams = [];
       if (paramCount >= 1) {
         bodyParams.push({ type: "text", text: member.name || "Customer" });
@@ -328,7 +362,11 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         media_url,
         senderConfig,
         senderPhoneId,
-        senderPhone
+        senderPhone,
+        {
+          skipAlreadySentInCampaign: true,
+          maxConsecutiveFailures,
+        }
       ).catch((err) => console.error("❌ Background campaign processing error:", err.message));
     }
 
@@ -345,12 +383,16 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     const responseBody = {
       message: isScheduled
         ? `Campaign successfully scheduled for ${new Date(scheduled_at).toLocaleString()}`
-        : "Campaign launched and queued for delivery",
+        : batchSize && totalEligibleCount > targetMembers.length
+          ? `Campaign started for batch of ${messages.length} (${totalEligibleCount - messages.length} remaining for later)`
+          : "Campaign launched and queued for delivery",
       campaign: {
         id: campaign.id,
         name: campaign.name,
         template_name: campaign.template_name,
         total_recipients: messages.length,
+        total_eligible: totalEligibleCount,
+        remaining_after_batch: Math.max(0, totalEligibleCount - messages.length),
         scheduled_at: campaign.scheduled_at,
         status: campaign.status,
         created_at: campaign.created_at,
@@ -401,7 +443,8 @@ router.get("/", async (req, res) => {
         COALESCE(ms.total_delivered, 0) as total_delivered,
         COALESCE(ms.total_read, 0) as total_read,
         COALESCE(ms.total_failed, 0) as total_failed,
-        COALESCE(clm.total_recipients, 0) as total_recipients
+        COALESCE(clm.total_recipients, 0) as total_recipients,
+        COALESCE(rem.remaining_count, 0) as remaining_count
       FROM public.campaigns c
       LEFT JOIN public.users u ON c.user_id = u.id
       LEFT JOIN LATERAL (
@@ -418,6 +461,31 @@ router.get("/", async (req, res) => {
         FROM public.contact_list_members clm_sub
         WHERE clm_sub.list_id = c.contact_list_id
       ) clm ON true
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int as remaining_count
+        FROM public.contact_list_members clm_r
+        JOIN public.contacts ct_r ON clm_r.contact_id = ct_r.id
+        WHERE clm_r.list_id = c.contact_list_id
+          AND COALESCE(ct_r.is_opted_out, false) = false
+          AND NOT EXISTS (
+            SELECT 1 FROM public.messages m_s
+            WHERE m_s.campaign_id = c.id
+              AND m_s.contact_id = ct_r.id
+              AND m_s.status IN ('sent', 'delivered', 'read')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.messages m_d
+            WHERE m_d.campaign_id = c.id
+              AND m_d.contact_id = ct_r.id
+              AND m_d.status = 'failed'
+              AND (
+                LOWER(COALESCE(m_d.error_message, '')) LIKE '%undeliverable%'
+                OR LOWER(COALESCE(m_d.error_message, '')) LIKE '%not on whatsapp%'
+                OR LOWER(COALESCE(m_d.error_message, '')) LIKE '%131026%'
+                OR LOWER(COALESCE(m_d.error_message, '')) LIKE '%opted out%'
+              )
+          )
+      ) rem ON true
       ${whereClause}
       ORDER BY c.created_at DESC`,
       params
@@ -488,15 +556,63 @@ router.get("/:id", async (req, res) => {
     }
 
     let totalInList = 0;
+    let alreadySentCount = 0;
+    let retryableFailedCount = 0;
+    let remainingUnsentCount = 0;
     if (camp && camp.contact_list_id) {
       const listCountRes = await db.query(
         `SELECT COUNT(*) FROM contact_list_members WHERE list_id = $1`,
         [camp.contact_list_id]
       ).catch(() => ({ rows: [{ count: 0 }] }));
       totalInList = parseInt(listCountRes.rows[0]?.count || 0, 10);
+
+      const remBreakdown = await db.query(
+        `SELECT
+          COUNT(*) FILTER (
+            WHERE EXISTS (
+              SELECT 1 FROM messages m
+              WHERE m.campaign_id = $2 AND m.contact_id = c.id AND m.status IN ('sent', 'delivered', 'read')
+            )
+          )::int AS already_sent,
+          COUNT(*) FILTER (
+            WHERE COALESCE(c.is_opted_out, false) = false
+              AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.campaign_id = $2 AND m.contact_id = c.id AND m.status IN ('sent', 'delivered', 'read')
+              )
+              AND EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.campaign_id = $2 AND m.contact_id = c.id AND m.status = 'failed'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.campaign_id = $2 AND m.contact_id = c.id AND m.status = 'failed'
+                  AND (
+                    LOWER(COALESCE(m.error_message, '')) LIKE '%undeliverable%'
+                    OR LOWER(COALESCE(m.error_message, '')) LIKE '%not on whatsapp%'
+                    OR LOWER(COALESCE(m.error_message, '')) LIKE '%131026%'
+                    OR LOWER(COALESCE(m.error_message, '')) LIKE '%opted out%'
+                  )
+              )
+          )::int AS retryable_failed,
+          COUNT(*) FILTER (
+            WHERE COALESCE(c.is_opted_out, false) = false
+              AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.campaign_id = $2 AND m.contact_id = c.id
+              )
+          )::int AS never_attempted
+         FROM contact_list_members clm
+         JOIN contacts c ON clm.contact_id = c.id
+         WHERE clm.list_id = $1`,
+        [camp.contact_list_id, id]
+      ).catch(() => ({ rows: [{ already_sent: 0, retryable_failed: 0, never_attempted: 0 }] }));
+
+      alreadySentCount = remBreakdown.rows[0]?.already_sent || 0;
+      retryableFailedCount = remBreakdown.rows[0]?.retryable_failed || 0;
+      remainingUnsentCount = remBreakdown.rows[0]?.never_attempted || 0;
     }
-    const totalProcessed = statsResult.rows.reduce((sum, r) => sum + parseInt(r.count || 0, 10), 0);
-    const unsentCount = Math.max(0, totalInList - totalProcessed);
+    const unsentCount = remainingUnsentCount + retryableFailedCount;
 
     res.json({
       ...camp,
@@ -504,6 +620,9 @@ router.get("/:id", async (req, res) => {
       stats: statsResult.rows,
       sender_breakdown: senderBreakdown.rows,
       total_in_list: totalInList,
+      already_sent_count: alreadySentCount,
+      retryable_failed_count: retryableFailedCount,
+      never_attempted_count: remainingUnsentCount,
       unsent_count: unsentCount,
     });
   } catch (err) {
@@ -876,14 +995,25 @@ router.post("/:id/retry", async (req, res) => {
 
 /**
  * POST /api/campaigns/:id/resume
- * Resumes dispatching to remaining unsent contacts in the campaign's contact list
+ * Resumes dispatching to remaining unsent & retryable-failed contacts (never resends already sent/delivered/read)
+ * Supports optional batch_size (e.g. 25, 50) and include_failed (default true)
  */
 router.post("/:id/resume", async (req, res) => {
   try {
     const { id } = req.params;
+    const rawBatchSize = parseInt(req.body?.batch_size, 10);
+    const batchSize = Number.isFinite(rawBatchSize) && rawBatchSize > 0 ? rawBatchSize : null;
+    const includeFailed = req.body?.include_failed !== false;
+    const rawMaxFailures = parseInt(req.body?.max_consecutive_failures, 10);
+    const maxConsecutiveFailures =
+      Number.isFinite(rawMaxFailures) && rawMaxFailures > 0 ? rawMaxFailures : 3;
 
     if (!isValidUuid(id)) {
       return res.status(400).json({ error: "Invalid campaign ID format." });
+    }
+
+    if (isCampaignActive(id)) {
+      return res.status(409).json({ error: "Campaign is already actively running." });
     }
 
     const campResult = await db.query(`SELECT * FROM campaigns WHERE id = $1`, [id]);
@@ -896,41 +1026,80 @@ router.post("/:id/resume", async (req, res) => {
       return res.status(400).json({ error: "Campaign does not have an associated contact list to resume." });
     }
 
-    // Find unsent contacts
+    // Find contacts that have NEVER been sent/delivered/read in this campaign (and not opted out).
+    // Retryable failed contacts (non-131026) are prioritized first so you continue right from where failures started!
     const unsentResult = await db.query(
-      `SELECT c.id, c.phone_number, c.name, c.city
+      `SELECT
+         c.id,
+         c.phone_number,
+         c.name,
+         c.city,
+         EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.campaign_id = $2 AND m.contact_id = c.id AND m.status = 'failed'
+         ) AS was_failed
        FROM contact_list_members clm
        JOIN contacts c ON clm.contact_id = c.id
        WHERE clm.list_id = $1
-         AND c.id NOT IN (
-           SELECT contact_id FROM messages WHERE campaign_id = $2
-         )`,
+         AND COALESCE(c.is_opted_out, false) = false
+         AND NOT EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.campaign_id = $2
+             AND m.contact_id = c.id
+             AND m.status IN ('sent', 'delivered', 'read')
+         )
+         ${
+           includeFailed
+             ? `AND NOT EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.campaign_id = $2
+                    AND m.contact_id = c.id
+                    AND m.status = 'failed'
+                    AND (
+                      LOWER(COALESCE(m.error_message, '')) LIKE '%undeliverable%'
+                      OR LOWER(COALESCE(m.error_message, '')) LIKE '%not on whatsapp%'
+                      OR LOWER(COALESCE(m.error_message, '')) LIKE '%131026%'
+                      OR LOWER(COALESCE(m.error_message, '')) LIKE '%opted out%'
+                    )
+                )`
+             : `AND NOT EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.campaign_id = $2
+                    AND m.contact_id = c.id
+                )`
+         }
+       ORDER BY was_failed DESC, c.id ASC`,
       [campaign.contact_list_id, id]
     );
 
-    const unsent = unsentResult.rows;
-    if (unsent.length === 0) {
+    const allRemaining = unsentResult.rows;
+    if (allRemaining.length === 0) {
+      await db.query("UPDATE campaigns SET status = 'completed' WHERE id = $1", [id]).catch(() => {});
       return res.json({
         success: true,
-        message: "All recipients in this list have already been sent to.",
+        message: "All eligible recipients in this list have already been sent to.",
         resumed_count: 0,
+        remaining_after_batch: 0,
       });
     }
 
+    const batchToSend = batchSize ? allRemaining.slice(0, batchSize) : allRemaining;
     const effectiveUserId = campaign.user_id || req.targetUserId || req.user?.id;
 
-    // Check wallet balance
+    // Check wallet balance for this batch
     if (effectiveUserId) {
       const userRes = await db.query("SELECT wallet_balance FROM public.users WHERE id = $1", [effectiveUserId]);
       const balance = parseFloat(userRes.rows[0]?.wallet_balance || 0);
       const marketingRate = RATES.marketing || 1.0148;
-      const requiredCost = Math.round(unsent.length * marketingRate * 10000) / 10000;
+      const requiredCost = Math.round(batchToSend.length * marketingRate * 10000) / 10000;
+      const maxAffordable = Math.floor(balance / marketingRate);
 
       if (balance < requiredCost) {
         return res.status(402).json({
-          error: `Insufficient wallet balance. Resuming requires ₹${requiredCost.toFixed(2)} for ${unsent.length} remaining recipients, but available balance is ₹${balance.toFixed(2)}.`,
+          error: `Insufficient wallet balance. Resuming ${batchToSend.length} recipient(s) requires ₹${requiredCost.toFixed(2)}, but available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can resume up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet first."}`,
           required: requiredCost,
           balance,
+          max_affordable: maxAffordable,
         });
       }
     }
@@ -965,11 +1134,41 @@ router.post("/:id/resume", async (req, res) => {
       senderConfig = await getUserMetaConfig(req, campaign.sender_channel_id);
     }
 
-    const messages = unsent.map((member) => ({
-      to: member.phone_number ? String(member.phone_number).replace(/\D/g, "") : "",
-      contactId: member.id,
-      bodyParams: [],
-    }));
+    // Inspect template to preserve language & body parameters on resume
+    let resolvedLanguageCode = campaign.language_code || "hi";
+    let paramCount = 0;
+    try {
+      const templates = await getTemplates(senderConfig);
+      const tpl = (templates || []).find((t) => t.name === campaign.template_name);
+      if (tpl) {
+        if (tpl.language) resolvedLanguageCode = tpl.language;
+        const bodyComponent = tpl.components?.find((c) => c.type === "BODY");
+        if (bodyComponent?.text) {
+          const matches = bodyComponent.text.match(/\{\{\d+\}\}/g);
+          if (matches) paramCount = new Set(matches).size;
+        }
+      }
+    } catch (e) {
+      console.warn("Could not inspect template on resume:", e.message);
+    }
+
+    const messages = batchToSend.map((member) => {
+      const bodyParams = [];
+      if (paramCount >= 1) {
+        bodyParams.push({ type: "text", text: member.name || "Customer" });
+      }
+      if (paramCount >= 2) {
+        bodyParams.push({ type: "text", text: member.city || "Valued Client" });
+      }
+      for (let i = 2; i < paramCount; i++) {
+        bodyParams.push({ type: "text", text: "Update" });
+      }
+      return {
+        to: member.phone_number ? String(member.phone_number).replace(/\D/g, "") : "",
+        contactId: member.id,
+        bodyParams,
+      };
+    });
 
     const io = req.app.get("io");
     resumeCampaignState(campaign.id);
@@ -977,20 +1176,29 @@ router.post("/:id/resume", async (req, res) => {
       messages,
       campaign.id,
       campaign.template_name,
-      campaign.language_code || "hi",
+      resolvedLanguageCode,
       io,
       campaign.media_id,
       campaign.media_type,
       campaign.media_url,
       senderConfig,
       senderPhoneId,
-      senderPhone
+      senderPhone,
+      {
+        skipAlreadySentInCampaign: true,
+        maxConsecutiveFailures,
+      }
     ).catch((err) => console.error("❌ Background resume campaign processing error:", err.message));
 
+    const remainingAfterBatch = Math.max(0, allRemaining.length - batchToSend.length);
     return res.json({
       success: true,
-      message: `Resumed campaign "${campaign.name}" for ${unsent.length} remaining recipients.`,
-      resumed_count: unsent.length,
+      message: batchSize && remainingAfterBatch > 0
+        ? `Resumed batch of ${batchToSend.length} recipient(s) for "${campaign.name}" (${remainingAfterBatch} more remaining after this batch).`
+        : `Resumed campaign "${campaign.name}" for ${batchToSend.length} remaining recipient(s).`,
+      resumed_count: batchToSend.length,
+      total_remaining_before: allRemaining.length,
+      remaining_after_batch: remainingAfterBatch,
     });
   } catch (err) {
     console.error("❌ Resume campaign error:", err);
