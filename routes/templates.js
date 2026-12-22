@@ -95,7 +95,17 @@ router.get("/", async (req, res) => {
 
     if (configsToQuery.length === 0) {
       const fallbackConfig = await getUserMetaConfig(req);
-      if (fallbackConfig) configsToQuery.push(fallbackConfig);
+      if (fallbackConfig) {
+        configsToQuery.push(fallbackConfig);
+      } else if (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID && process.env.META_ACCESS_TOKEN) {
+        configsToQuery.push({
+          phoneId: process.env.WHATSAPP_PHONE_NUMBER_ID || null,
+          wabaId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID,
+          token: process.env.META_ACCESS_TOKEN,
+          displayPhone: process.env.COMPANY_WHATSAPP_NUMBER || process.env.META_DISPLAY_PHONE_NUMBER || "Platform Default",
+          verifiedName: "Assudanidevelopers",
+        });
+      }
     }
 
     // 2. Query Meta API for templates across all tenant WABAs
@@ -112,7 +122,25 @@ router.get("/", async (req, res) => {
           templateCacheMap.set(cacheKey, { data: tpls, time: now });
         } catch (err) {
           console.warn(`Could not fetch templates for WABA ${conf.wabaId}:`, err.message);
-          tpls = [];
+          // Fallback to live .env token if DB token is stale for the same WABA
+          if (
+            process.env.META_ACCESS_TOKEN &&
+            process.env.WHATSAPP_BUSINESS_ACCOUNT_ID &&
+            String(conf.wabaId) === String(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID)
+          ) {
+            try {
+              tpls = await getTemplates({
+                ...conf,
+                token: process.env.META_ACCESS_TOKEN,
+              });
+              templateCacheMap.set(cacheKey, { data: tpls, time: now });
+            } catch (fallbackErr) {
+              console.warn(`Fallback .env template fetch also failed for WABA ${conf.wabaId}:`, fallbackErr.message);
+              tpls = [];
+            }
+          } else {
+            tpls = [];
+          }
         }
       }
 
