@@ -44,7 +44,7 @@ async function checkAndDeductMessageFund(userId, options = {}) {
     await client.query("BEGIN");
 
     const userRes = await client.query(
-      "SELECT id, username, wallet_balance, currency FROM public.users WHERE id = $1 FOR UPDATE",
+      "SELECT id, username, role, wallet_balance, currency FROM public.users WHERE id = $1 FOR UPDATE",
       [userId]
     );
 
@@ -55,6 +55,22 @@ async function checkAndDeductMessageFund(userId, options = {}) {
 
     const user = userRes.rows[0];
     const currentBalance = parseFloat(user.wallet_balance || 0);
+
+    // Master Admin panel has unlimited sending (no wallet balance restriction or deduction)
+    const isMasterAdminUser =
+      user.role === "master_admin" ||
+      (user.username && user.username.toLowerCase() === "piyushassudani");
+    if (isMasterAdminUser) {
+      await client.query("ROLLBACK");
+      return {
+        allowed: true,
+        txId: null,
+        cost: 0,
+        newBalance: currentBalance,
+        isFreeTier: true,
+        isUnlimitedAdmin: true,
+      };
+    }
 
     // Handle ₹0.00 free tier safely inside the same transaction
     if (cost === 0) {

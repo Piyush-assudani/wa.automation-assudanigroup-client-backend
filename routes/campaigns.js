@@ -227,24 +227,31 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
     const effectiveUserId = req.targetUserId || req.user?.id || null;
 
     // WALLET BALANCE ENFORCEMENT
-    // Ensure client has enough balance for at least this batch (and auto-pause guards exact deduction mid-run)
+    // Ensure client has enough balance for at least this batch (Master Admin has unlimited sending)
     if (effectiveUserId) {
       const userRes = await db.query(
-        "SELECT wallet_balance FROM public.users WHERE id = $1",
+        "SELECT role, username, wallet_balance FROM public.users WHERE id = $1",
         [effectiveUserId]
       );
-      const balance = parseFloat(userRes.rows[0]?.wallet_balance || 0);
-      const marketingRate = RATES.marketing || 1.0148;
-      const requiredCost = Math.round(targetMembers.length * marketingRate * 10000) / 10000;
-      const maxAffordable = Math.floor(balance / marketingRate);
+      const uRow = userRes.rows[0];
+      const isUnlimitedAdmin =
+        uRow?.role === "master_admin" ||
+        (uRow?.username && uRow.username.toLowerCase() === "piyushassudani");
 
-      if (balance < requiredCost) {
-        return res.status(402).json({
-          error: `Insufficient wallet balance. This batch has ${targetMembers.length} recipient(s) requiring ₹${requiredCost.toFixed(2)} (at ₹${marketingRate}/marketing message), but your available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can send up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet before launching."}`,
-          required: requiredCost,
-          balance,
-          max_affordable: maxAffordable,
-        });
+      if (!isUnlimitedAdmin) {
+        const balance = parseFloat(uRow?.wallet_balance || 0);
+        const marketingRate = RATES.marketing || 1.0148;
+        const requiredCost = Math.round(targetMembers.length * marketingRate * 10000) / 10000;
+        const maxAffordable = Math.floor(balance / marketingRate);
+
+        if (balance < requiredCost) {
+          return res.status(402).json({
+            error: `Insufficient wallet balance. This batch has ${targetMembers.length} recipient(s) requiring ₹${requiredCost.toFixed(2)} (at ₹${marketingRate}/marketing message), but your available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can send up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet before launching."}`,
+            required: requiredCost,
+            balance,
+            max_affordable: maxAffordable,
+          });
+        }
       }
     }
 
@@ -1086,21 +1093,31 @@ router.post("/:id/resume", async (req, res) => {
     const batchToSend = batchSize ? allRemaining.slice(0, batchSize) : allRemaining;
     const effectiveUserId = campaign.user_id || req.targetUserId || req.user?.id;
 
-    // Check wallet balance for this batch
+    // Check wallet balance for this batch (Master Admin has unlimited sending)
     if (effectiveUserId) {
-      const userRes = await db.query("SELECT wallet_balance FROM public.users WHERE id = $1", [effectiveUserId]);
-      const balance = parseFloat(userRes.rows[0]?.wallet_balance || 0);
-      const marketingRate = RATES.marketing || 1.0148;
-      const requiredCost = Math.round(batchToSend.length * marketingRate * 10000) / 10000;
-      const maxAffordable = Math.floor(balance / marketingRate);
+      const userRes = await db.query(
+        "SELECT role, username, wallet_balance FROM public.users WHERE id = $1",
+        [effectiveUserId]
+      );
+      const uRow = userRes.rows[0];
+      const isUnlimitedAdmin =
+        uRow?.role === "master_admin" ||
+        (uRow?.username && uRow.username.toLowerCase() === "piyushassudani");
 
-      if (balance < requiredCost) {
-        return res.status(402).json({
-          error: `Insufficient wallet balance. Resuming ${batchToSend.length} recipient(s) requires ₹${requiredCost.toFixed(2)}, but available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can resume up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet first."}`,
-          required: requiredCost,
-          balance,
-          max_affordable: maxAffordable,
-        });
+      if (!isUnlimitedAdmin) {
+        const balance = parseFloat(uRow?.wallet_balance || 0);
+        const marketingRate = RATES.marketing || 1.0148;
+        const requiredCost = Math.round(batchToSend.length * marketingRate * 10000) / 10000;
+        const maxAffordable = Math.floor(balance / marketingRate);
+
+        if (balance < requiredCost) {
+          return res.status(402).json({
+            error: `Insufficient wallet balance. Resuming ${batchToSend.length} recipient(s) requires ₹${requiredCost.toFixed(2)}, but available balance is ₹${balance.toFixed(2)}.${maxAffordable > 0 ? ` You can resume up to ${maxAffordable} message(s) by setting Batch Size to ${maxAffordable}.` : " Please recharge your wallet first."}`,
+            required: requiredCost,
+            balance,
+            max_affordable: maxAffordable,
+          });
+        }
       }
     }
 
