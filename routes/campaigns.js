@@ -29,6 +29,7 @@ const {
   checkWallet,
 } = require("../services/campaignService");
 const { uploadFileToServer } = require("../services/localStorageService");
+const { closedUntil } = require("../services/webPace");
 const { getIdempotentResponse, saveIdempotentResponse } = require("../services/idempotency");
 const { validateCampaignGuardrails, validateMetaContent } = require("../services/metaPolicyGuard");
 const { uploadMediaToMeta } = require("../services/metaApi");
@@ -273,7 +274,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         ? `Campaign scheduled for ${scheduledFor.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" })} IST for ${people}.${skippedNote}`
         : leftover > 0
           ? `Campaign started for batch of ${recipients.length} (${leftover} remaining for later).${skippedNote}`
-          : `Campaign started for ${people}.${skippedNote}`,
+          : `Campaign started for ${people}.${skippedNote}${isWeb && closedUntil() ? " WhatsApp Web campaigns go out between 9 AM and 8 PM, so it begins in the morning." : ""}`,
       campaign: {
         id: campaign.id,
         name: campaign.name,
@@ -296,7 +297,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         buildMessages(recipients, template?.paramCount || 0, campaign.message_text),
         campaign.id, templateName, languageCode, req.app.get("io"),
         mediaId, mediaType, mediaUrl, sender.config, sender.phoneId, sender.phone,
-        { maxConsecutiveFailures: maxFailures }
+        { maxConsecutiveFailures: maxFailures, partial: leftover > 0 }
       ).catch((err) => console.error("❌ Background campaign processing error:", err.message));
     }
 
@@ -553,7 +554,7 @@ const startRound = async (req, { onlyContacts = null, includeFailed = true, batc
       template.language || campaign.language_code || "en_US", req.app.get("io"),
       campaign.media_id, campaign.media_type || template.headerFormat, campaign.media_url,
       sender.config, sender.phoneId, sender.phone,
-      { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3 }
+      { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3, partial: batch.length < remaining.length || !!onlyContacts }
     ).catch((err) => console.error("❌ Background campaign round error:", err.message));
 
     const again = batch.filter((c) => c.was_failed).length;

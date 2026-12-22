@@ -13,6 +13,7 @@ const { findKey } = require("../services/apiAccess");
 const { deliverMessage } = require("../services/outbound");
 const { inspectTemplate } = require("../services/campaignService");
 const { getTemplates, sendTextMessage, sendTemplateMessage, sendMediaMessage } = require("../services/metaApi");
+const { waitForApiTurn } = require("../services/webPace");
 const { getIdempotentResponse, saveIdempotentResponse } = require("../services/idempotency");
 const { validateMetaContent } = require("../services/metaPolicyGuard");
 const { assertPublicUrl } = require("../services/safeDownload");
@@ -160,6 +161,9 @@ const buildMessage = async (req, config, contact) => {
   if (isWeb) {
     const blocked = await webWhatsApp.sendingBlocked(config);
     if (blocked) throw refuse(409, "sender_not_ready", blocked);
+    if (!(await waitForApiTurn(config.channelId))) {
+      throw refuse(429, "too_fast", "Too many messages are waiting for this WhatsApp Web number. Send one about every 10 seconds.");
+    }
   }
 
   if (type === "media") {

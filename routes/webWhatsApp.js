@@ -5,6 +5,7 @@ const db = require("../db");
 const { authenticate, requireWorkspaceOwner, requireMasterAdmin } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, isWebAllowed } = require("../services/tenancy");
 const web = require("../services/webWhatsApp");
+const { dailyLimit } = require("../services/webPace");
 
 router.use(authenticate);
 
@@ -22,7 +23,8 @@ const describe = async (channel) => ({
   verified_name: channel.verified_name,
   client_username: channel.client_username,
   created_at: channel.created_at,
-  daily_limit: channel.daily_limit || web.DEFAULT_DAILY_LIMIT,
+  daily_limit: dailyLimit(channel),
+  daily_limit_chosen: !!channel.daily_limit,
   sent_today: await web.sentToday(channel.phone_number_id),
   ...(({ status, error }) => ({ status, error }))(await web.getStatus(channel.id)),
 });
@@ -147,8 +149,9 @@ router.patch("/:id", async (req, res) => {
     let limit = req.channel.daily_limit;
     if (req.body?.daily_limit !== undefined) {
       if (!isMasterAdmin(req.user)) return res.status(403).json({ error: "Only the administrator can change the daily limit." });
-      limit = Number(req.body.daily_limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+      // null goes back to the automatic limit
+      limit = req.body.daily_limit === null ? null : Number(req.body.daily_limit);
+      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 1000)) {
         return res.status(400).json({ error: "The daily limit must be between 1 and 1000." });
       }
     }

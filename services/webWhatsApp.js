@@ -16,7 +16,6 @@ const SERVER_ID = crypto.randomUUID();
 const LEASE_SECONDS = 60;
 const HEARTBEAT_MS = 20 * 1000;
 const MAX_INCOMING_FILE = 25 * 1024 * 1024;
-const DEFAULT_DAILY_LIMIT = 200;
 
 const sessions = new Map(); // channel id -> live session
 let io = null;
@@ -435,17 +434,16 @@ const stopTenant = async (userId) => {
 const sentToday = async (phoneId) =>
   Number((await db.query(
     `SELECT COUNT(*) AS n FROM messages WHERE sender_phone_number_id = $1 AND direction = 'outbound' AND status <> 'failed'
-       AND (campaign_id IS NOT NULL OR api_key_id IS NOT NULL) AND timestamp > NOW() - INTERVAL '24 hours'`,
+       AND (campaign_id IS NOT NULL OR api_key_id IS NOT NULL) AND timestamp >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'`,
     [phoneId]
   )).rows[0].n);
 
 /** Why this number cannot send campaign or API messages right now, or null. */
 const sendingBlocked = async (config) => {
   if (!isConnected(config.channelId)) return "The linked WhatsApp number is not connected. Connect it in Settings, then resume.";
-  const limit = config.dailyLimit || DEFAULT_DAILY_LIMIT;
-  if ((await sentToday(config.phoneId)) >= limit) return `This linked number has sent its limit of ${limit} messages for 24 hours. Resume tomorrow.`;
-  return null;
+  return (await limitReached(config)) ? `This linked number has sent its limit of ${config.dailyLimit} messages for today. Try again tomorrow.` : null;
 };
+const limitReached = async (config) => (await sentToday(config.phoneId)) >= config.dailyLimit;
 
 const remember = (session, id, content) => {
   session.ownIds.add(id);
@@ -552,7 +550,7 @@ const stopWebWhatsApp = async () => {
 };
 
 module.exports = {
-  DEFAULT_DAILY_LIMIT, connect, stop, logout, getStatus, isConnected, stopTenant, sentToday, sendingBlocked, sendText, sendMedia,
+  connect, stop, logout, getStatus, isConnected, stopTenant, sentToday, sendingBlocked, limitReached, sendText, sendMedia,
   startWebWhatsApp, stopWebWhatsApp, tick,
   _setSocketFactory: (factory) => (socketFactory = factory),
   _sessions: sessions,

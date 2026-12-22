@@ -18,6 +18,8 @@ const dispatch = async (io, campaign) => {
   try {
     const remaining = await fetchRemainingContacts(campaign.id);
     if (remaining.length === 0) {
+      // A campaign that was waiting for the morning may have nobody left
+      if (Number(campaign.total_sent) > 0) return await setStatus(io, campaign, "completed");
       await setStatus(io, campaign, "failed", "The selected lists have no eligible recipients.");
       return;
     }
@@ -42,7 +44,7 @@ const dispatch = async (io, campaign) => {
       sender.config,
       sender.phoneId,
       sender.phone,
-      { maxConsecutiveFailures: campaign.max_consecutive_failures }
+      { maxConsecutiveFailures: campaign.max_consecutive_failures, partial: batch.length < remaining.length }
     ).catch((err) => console.error(`Scheduled campaign ${campaign.id} error:`, err.message));
   } catch (err) {
     console.error(`Could not start scheduled campaign ${campaign.id}:`, err.message);

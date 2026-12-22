@@ -293,8 +293,47 @@ const call = async (token, method, url, body, headers = {}) => {
   r = await launch(T.a, { message_text: "again", contact_list_ids: [more.list] });
   const wc2 = r.data.campaign?.id || r.data.id;
   await settled(wc2); await wait(100);
-  check("daily limit pauses in the middle", (await one("SELECT status FROM campaigns WHERE id=$1", [wc2])).status === "paused" && (await detail(wc2)).people.total_reached === 1, await detail(wc2));
+  const waiting = await one("SELECT status, scheduled_at > NOW() - INTERVAL '10 years' AS later FROM campaigns WHERE id=$1", [wc2]);
+  check("a used-up daily limit waits for the morning", waiting.status === (process.env.ENABLE_SCHEDULER === "false" ? "paused" : "scheduled") && (await detail(wc2)).people.total_reached === 1, waiting);
   await db.query("UPDATE user_whatsapp_channels SET daily_limit = NULL WHERE id=$1", [webA]);
+
+  // slow and only in the daytime
+  const pace = require("../services/webPace"), scheduler = require("../services/campaignScheduler");
+  const wasOff = process.env.ENABLE_SCHEDULER;
+  delete process.env.ENABLE_SCHEDULER;
+  await db.query("UPDATE campaigns SET status='paused' WHERE id=$1", [wc2]);
+  const night = await addList(U.a, ["919200000021", "919200000022", "919200000023"]);
+  pace._setClock(() => Date.parse("2026-01-05T17:00:00Z")); // 10:30 PM in India
+  f0 = fake.sent.length;
+  r = await launch(T.a, { message_text: "night", contact_list_ids: [night.list] });
+  const wc3 = r.data.campaign.id;
+  const statusOf = async (id) => (await one("SELECT status, scheduled_at FROM campaigns WHERE id=$1", [id]));
+  check("nothing leaves at night", await until(async () => (await statusOf(wc3)).status === "scheduled") && fake.sent.length === f0 && (await statusOf(wc3)).scheduled_at.toISOString() === "2026-01-06T03:30:00.000Z" && /in the morning/.test(r.data.message), [await statusOf(wc3), r.data.message]);
+  pace._setClock(() => Date.parse("2026-01-06T03:31:00Z"));
+  await scheduler.tick(null);
+  check("it continues by itself in the morning, once per person", await until(async () => (await statusOf(wc3)).status === "completed", 5000) && fake.sent.length === f0 + 3, [await statusOf(wc3), fake.sent.length - f0]);
+  pace._setClock(() => Date.parse("2026-01-05T17:00:00Z"));
+  const part = await addList(U.a, ["919200000031", "919200000032"]);
+  r = await launch(T.a, { message_text: "batch", contact_list_ids: [part.list], batch_size: 1 });
+  check("a batch never goes on by itself", await until(async () => (await statusOf(r.data.campaign.id)).status === "paused"), await statusOf(r.data.campaign.id));
+  pace._setClock(() => Date.parse("2026-01-05T06:30:00Z"));
+  const dead = Array.from({ length: 14 }, (_, i) => `9192000001${10 + i}`);
+  dead.forEach((p) => fake.notOnWhatsApp.add(p));
+  const deadList = await addList(U.a, dead);
+  r = await launch(T.a, { message_text: "old list", contact_list_ids: [deadList.list] });
+  const wc4 = r.data.campaign.id;
+  check("a list of dead numbers is stopped", await until(async () => (await statusOf(wc4)).status === "paused", 5000) && (await num("SELECT COUNT(*) FROM messages WHERE campaign_id=$1", [wc4])) === 10, await num("SELECT COUNT(*) FROM messages WHERE campaign_id=$1", [wc4]));
+  fake.notOnWhatsApp.clear();
+  if (wasOff !== undefined) process.env.ENABLE_SCHEDULER = wasOff;
+  const ago = (days) => ({ created_at: new Date(Date.now() - days * 86400000) });
+  check("a new number starts small", [0, 4, 10, 30].map((d) => pace.dailyLimit(ago(d))).join() === "20,40,70,120" && pace.dailyLimit({ ...ago(0), daily_limit: 300 }) === 300);
+  r = await call(T.master, "PATCH", `/api/web-whatsapp/${webM}`, { daily_limit: 5 });
+  const auto = await call(T.master, "PATCH", `/api/web-whatsapp/${webM}`, { daily_limit: null });
+  check("the limit can go back to automatic", r.data.daily_limit === 5 && r.data.daily_limit_chosen && auto.data.daily_limit === 20 && !auto.data.daily_limit_chosen, [r.data, auto.data]);
+  const began = Date.now();
+  await Promise.all([1, 2, 3, 4].map(() => pace.waitForTurn("same-number")));
+  check("two campaigns on one number share its pace", Date.now() - began >= 55, Date.now() - began);
+  await db.query("UPDATE user_whatsapp_channels SET daily_limit = 200 WHERE id=$1", [webA]);
 
   // connection trouble
   let n = fake.sockets.length;

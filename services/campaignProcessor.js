@@ -1,6 +1,7 @@
 const db = require("../db");
 const crypto = require("crypto");
 const { sendTemplateMessage, sendTextMessage, sendMediaMessage } = require("./metaApi");
+const webPace = require("./webPace");
 const { claimRecipient, settleClaim } = require("./campaignClaims");
 const { emitToTenant } = require("./realtime");
 const { checkAndDeductMessageFund, refundMessageFund, linkFundToMessage } = require("../routes/billing");
@@ -29,8 +30,6 @@ const releaseCampaign = (id) => runs.delete(String(id));
 
 const MIN_GAP_MS = 150;
 const MAX_GAP_MS = 5000;
-// A linked phone is a normal WhatsApp account, so it sends at a calm, steady pace
-const WEB_GAP_MS = process.env.NODE_ENV === "test" ? 20 : 8000;
 const RATE_LIMIT_WAITS_MS = process.env.NODE_ENV === "test" ? [10, 10] : [3000, 8000, 20000];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -257,6 +256,21 @@ const processInMemory = async (
 
   const pause = (reason, message) => setStatus(campaign, io, "paused", { reason, message });
 
+  /** Night, or the day's limit is used up: the scheduler continues by itself in the morning. */
+  const continueAt = async (at, reason) => {
+    // A batch ends where the person said, and without the scheduler nobody would wake it up
+    if (options.partial || process.env.ENABLE_SCHEDULER === "false") return pause("web_number", `${reason} Resume it tomorrow.`);
+    const updated = await db.query(
+      "UPDATE campaigns SET status = 'scheduled', scheduled_at = $2 WHERE id = $1 AND status = 'in_progress' RETURNING id",
+      [campaign.id, at]
+    );
+    if (updated.rows.length === 0) return undefined; // paused by hand meanwhile
+    emitToTenant(io, campaign.user_id, "campaign_status_changed", {
+      campaignId: campaign.id, status: "scheduled", scheduled_at: at, reason: "web_number", message: `${reason} It continues by itself in the morning.`,
+    });
+    return undefined;
+  };
+
   try {
     const campRes = await db.query("SELECT * FROM campaigns WHERE id = $1", [campaignId]);
     if (!campRes.rows[0]) return;
@@ -268,13 +282,23 @@ const processInMemory = async (
     });
     let consecutiveFailures = 0;
     const isWeb = customMetaConfig?.kind === "web";
+    const web = isWeb ? require("./webWhatsApp") : null;
+    let tried = 0;
+    let notOnWhatsApp = 0;
 
     for (let i = 0; i < messages.length; i++) {
       if (run.stop) return await pause("manual", `Campaign "${campaign.name}" paused.`);
 
       const message = messages[i];
       if (isWeb) {
-        const blocked = await require("./webWhatsApp").sendingBlocked(customMetaConfig);
+        const closed = webPace.closedUntil();
+        if (closed) return await continueAt(closed, "WhatsApp Web campaigns go out between 9 AM and 8 PM.");
+        await webPace.waitForTurn(customMetaConfig.channelId, () => run.stop);
+        if (run.stop) return await pause("manual", `Campaign "${campaign.name}" paused.`);
+        if (await web.limitReached(customMetaConfig)) {
+          return await continueAt(webPace.nextMorning(), `Today's limit of ${customMetaConfig.dailyLimit} messages is used up.`);
+        }
+        const blocked = await web.sendingBlocked(customMetaConfig);
         if (blocked) return await pause("web_number", blocked);
       }
 
@@ -287,6 +311,14 @@ const processInMemory = async (
           "insufficient_funds",
           `Auto-paused: Wallet balance insufficient before sending to ${message.to}. Remaining recipients are safely unsent so you can resume after recharge.`
         );
+      }
+      // Many dead numbers mean an old or bought list, the quickest way to lose the number
+      if (isWeb && outcome !== "skipped") {
+        tried += 1;
+        if (outcome === "failed" && isNonWhatsAppError(result)) notOnWhatsApp += 1;
+        if (tried >= 10 && notOnWhatsApp / tried > 0.3) {
+          return await pause("web_number", `Stopped to protect your number: ${notOnWhatsApp} of the last ${tried} people are not on WhatsApp. Clean the list, then resume.`);
+        }
       }
       if (outcome === "sent") consecutiveFailures = 0;
       if (outcome === "failed") {
@@ -304,9 +336,7 @@ const processInMemory = async (
         }
       }
 
-      if (i < messages.length - 1) {
-        await sleep(isWeb ? WEB_GAP_MS : run.gap || MIN_GAP_MS);
-      }
+      if (!isWeb && i < messages.length - 1) await sleep(run.gap || MIN_GAP_MS);
     }
 
     const remaining = await require("./campaignService").countRemainingContacts(campaignId);

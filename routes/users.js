@@ -272,7 +272,7 @@ router.get("/channels", async (req, res) => {
     const webAllowed = await isWebAllowed(db, effectiveUserId);
     const linkedRes = webAllowed
       ? await db.query(
-          `SELECT id, channel_name, display_phone_number, verified_name FROM public.user_whatsapp_channels
+          `SELECT id, channel_name, display_phone_number, verified_name, daily_limit, created_at FROM public.user_whatsapp_channels
            WHERE user_id = $1 AND kind = 'web' AND display_phone_number IS NOT NULL ORDER BY created_at`,
           [effectiveUserId]
         )
@@ -297,7 +297,7 @@ router.get("/channels", async (req, res) => {
 
     return res.json({
       channels: channelsRes.rows,
-      web_channels: linkedRes.rows.map((c) => ({ ...c, kind: "web", connected: webWhatsApp.isConnected(c.id) })),
+      web_channels: linkedRes.rows.map((c) => ({ ...c, daily_limit: require("../services/webPace").dailyLimit(c), kind: "web", connected: webWhatsApp.isConnected(c.id) })),
       web_allowed: webAllowed,
       company: companyConfig,
       active_mode: user?.whatsapp_mode || "company",

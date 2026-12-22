@@ -153,7 +153,7 @@ const webChannelToConfig = async (c) => {
     wabaId: null,
     displayPhone: c.display_phone_number,
     verifiedName: c.verified_name || c.channel_name,
-    dailyLimit: c.daily_limit,
+    dailyLimit: require("../services/webPace").dailyLimit(c),
   };
 };
 
