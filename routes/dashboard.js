@@ -2,10 +2,14 @@ const express = require("express");
 const router = express.Router();
 const db = require("../db");
 const { authenticate } = require("../middleware/authMiddleware");
+const { getScopeUserId } = require("../services/tenancy");
 
 // In-memory cache for dashboard stats (5-second TTL, can be bypassed with ?nocache=1 or cleared)
 const dashboardCache = new Map();
 const DASHBOARD_CACHE_TTL = 5 * 1000;
+
+// Days start at midnight in India, not in UTC
+const istDate = (column) => `(${column} AT TIME ZONE 'Asia/Kolkata')::date`;
 
 function invalidateDashboardCache() {
   dashboardCache.clear();
@@ -17,20 +21,13 @@ router.get("/", async (req, res) => {
   try {
     const { startDate, endDate, nocache } = req.query;
 
-    const isMasterAdmin =
-      req.user?.role === "master_admin" ||
-      (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const targetClientId = req.headers["x-client-id"];
-
-    // Multi-tenant Scoping:
-    // If master admin without targetClientId, effectiveUserId is null (Global Mode across all clients)
-    // If client, effectiveUserId is req.targetUserId || req.user.id
-    let effectiveUserId = null;
-    if (isMasterAdmin && targetClientId) {
-      effectiveUserId = targetClientId;
-    } else if (!isMasterAdmin) {
-      effectiveUserId = req.targetUserId || req.user?.id;
+    const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
+    if ((startDate && !isDate(startDate)) || (endDate && !isDate(endDate))) {
+      return res.status(400).json({ error: "Dates must be in YYYY-MM-DD format." });
     }
+
+    // null = every client (master admin with no client selected)
+    const effectiveUserId = getScopeUserId(req);
 
     const cacheKey = `${effectiveUserId || "global"}_${startDate || "all"}_${endDate || "all"}`;
     if (!nocache && nocache !== "1" && nocache !== "true") {
@@ -76,22 +73,20 @@ router.get("/", async (req, res) => {
     if (startDate && endDate) {
       campaignParams.push(startDate, endDate);
       campaignWhere.push(
-        `DATE(created_at) >= $${campaignParams.length - 1} AND DATE(created_at) <= $${campaignParams.length}`
+        `${istDate("created_at")} BETWEEN $${campaignParams.length - 1}::date AND $${campaignParams.length}::date`
       );
     }
     const campWhereStr = campaignWhere.length > 0 ? `WHERE ${campaignWhere.join(" AND ")}` : "";
 
     const campaignsRes = await db.query(
       `SELECT 
-        COUNT(*) as total_campaigns,
-        COALESCE(SUM(total_sent), 0) as total_sent
+        COUNT(*) as total_campaigns
       FROM public.campaigns
       ${campWhereStr}`,
       campaignParams
     );
     const c = campaignsRes.rows[0] || {};
     const totalCampaigns = parseInt(c.total_campaigns || 0, 10);
-    const campaignsSent = parseInt(c.total_sent || 0, 10);
 
     // 4. Message counts from messages table
     let msgWhere = [];
@@ -99,14 +94,14 @@ router.get("/", async (req, res) => {
     let msgFrom = "public.messages m";
 
     if (effectiveUserId) {
-      msgFrom += " JOIN public.contacts c ON m.contact_id = c.id";
+      msgFrom += " JOIN public.contacts c ON m.contact_id = c.id LEFT JOIN public.campaigns cmp ON cmp.id = m.campaign_id";
       msgParams.push(effectiveUserId);
-      msgWhere.push(`c.user_id = $${msgParams.length}`);
+      msgWhere.push(`COALESCE(m.user_id, cmp.user_id, c.user_id) = $${msgParams.length}`);
     }
     if (startDate && endDate) {
       msgParams.push(startDate, endDate);
       msgWhere.push(
-        `DATE(m.timestamp) >= $${msgParams.length - 1} AND DATE(m.timestamp) <= $${msgParams.length}`
+        `${istDate("m.timestamp")} BETWEEN $${msgParams.length - 1}::date AND $${msgParams.length}::date`
       );
     }
     const msgWhereStr = msgWhere.length > 0 ? `WHERE ${msgWhere.join(" AND ")}` : "";
@@ -122,7 +117,6 @@ router.get("/", async (req, res) => {
       msgParams
     );
 
-    let totalMessagesSent = 0;
     let totalMessagesReceived = 0;
     let exactSent = 0;
     let exactDelivered = 0;
@@ -134,7 +128,6 @@ router.get("/", async (req, res) => {
       if (row.direction === "inbound") {
         totalMessagesReceived += count;
       } else {
-        totalMessagesSent += count;
         if (row.status === "sent") exactSent += count;
         else if (row.status === "delivered") exactDelivered += count;
         else if (row.status === "read") exactRead += count;
@@ -142,7 +135,9 @@ router.get("/", async (req, res) => {
       }
     });
 
-    const finalSent = Math.max(campaignsSent, totalMessagesSent);
+    // Each message has one current status: a read message was also sent and delivered.
+    // Failed messages never reached WhatsApp users, so they are not counted as sent.
+    const finalSent = exactSent + exactDelivered + exactRead;
     const finalDelivered = exactDelivered + exactRead;
     const finalRead = exactRead;
     const finalFailed = exactFailed;

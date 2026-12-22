@@ -4,9 +4,8 @@ const db = require("../db");
 const { authenticate, requireMasterAdmin } = require("../middleware/authMiddleware");
 const { getIdempotentResponse, saveIdempotentResponse } = require("../services/idempotency");
 
-const isValidUuid = (val) =>
-  typeof val === "string" &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
+const { isValidUuid, isMasterAdmin, getScopeUserId } = require("../services/tenancy");
+const { emitToTenant } = require("../services/realtime");
 
 // Safe Category Rates (INR / Message)
 const RATES = {
@@ -16,11 +15,18 @@ const RATES = {
   service: 0.40,
 };
 
-/**
- * Helper to get the effective client user ID
- */
-const getEffectiveUserId = (req) => {
-  return req.targetUserId || req.user?.id;
+/** Price of one message. Unknown categories are priced as marketing. */
+const getRate = (category) => RATES[String(category || "").toLowerCase()] ?? RATES.marketing;
+
+// A debit counts as a message only when it has a recipient. Manual deductions by
+// an admin are debits too, but they are not messages and not message spend.
+const MESSAGE_DEBIT_SQL = "type = 'debit' AND status = 'completed' AND recipient_phone IS NOT NULL";
+
+const requireBillingAccess = (req, res, next) => {
+  if (!isMasterAdmin(req.user) && req.user.show_billing === false) {
+    return res.status(403).json({ error: "Billing dashboard is disabled for this account." });
+  }
+  next();
 };
 
 /**
@@ -37,7 +43,7 @@ async function checkAndDeductMessageFund(userId, options = {}) {
     customDescription = null,
   } = options;
 
-  const cost = RATES[category] !== undefined ? RATES[category] : RATES.marketing;
+  const cost = getRate(category);
   const client = await db.getClient();
 
   try {
@@ -57,10 +63,7 @@ async function checkAndDeductMessageFund(userId, options = {}) {
     const currentBalance = parseFloat(user.wallet_balance || 0);
 
     // Master Admin panel has unlimited sending (no wallet balance restriction or deduction)
-    const isMasterAdminUser =
-      user.role === "master_admin" ||
-      (user.username && user.username.toLowerCase() === "piyushassudani");
-    if (isMasterAdminUser) {
+    if (isMasterAdmin(user)) {
       await client.query("ROLLBACK");
       return {
         allowed: true,
@@ -140,6 +143,15 @@ async function checkAndDeductMessageFund(userId, options = {}) {
 }
 
 /**
+ * Links a debit to the message it paid for, so the webhook can refund it if
+ * WhatsApp later reports that the message was not delivered.
+ */
+async function linkFundToMessage(txId, messageId) {
+  if (!txId || !messageId) return;
+  await db.query("UPDATE public.wallet_transactions SET message_id = $1 WHERE id = $2", [messageId, txId]);
+}
+
+/**
  * Atomically refund a message transaction if delivery failed.
  * Uses FOR UPDATE on both the transaction and user rows to prevent double-refunds.
  */
@@ -212,18 +224,10 @@ async function refundMessageFund(userId, txId, reason = "Message Delivery Failed
  * Returns wallet metrics, balance, rates, and breakdown by category
  * Supports client filtering for Master Admin, and Global SaaS aggregated metrics
  */
-router.get("/summary", authenticate, async (req, res) => {
+router.get("/summary", authenticate, requireBillingAccess, async (req, res) => {
   try {
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const targetClientId = req.headers["x-client-id"] || req.query.client_id;
-    const effectiveUserId = targetClientId || (!isMaster ? req.user?.id : null);
-
-    if (!isMaster) {
-      const uRes = await db.query("SELECT show_billing FROM public.users WHERE id = $1", [req.user?.id]);
-      if (uRes.rows[0] && uRes.rows[0].show_billing === false) {
-        return res.status(403).json({ error: "Billing dashboard is disabled for this account." });
-      }
-    }
+    const isMaster = isMasterAdmin(req.user);
+    const effectiveUserId = getScopeUserId(req);
 
     let balance = 0;
     let currency = "INR";
@@ -248,9 +252,6 @@ router.get("/summary", authenticate, async (req, res) => {
       }
 
       const user = userRes.rows[0];
-      if (!isMaster && user.show_billing === false) {
-        return res.status(403).json({ error: "Billing dashboard is disabled for this account." });
-      }
       balance = parseFloat(user.wallet_balance || 0);
       currency = user.currency || "INR";
 
@@ -258,8 +259,8 @@ router.get("/summary", authenticate, async (req, res) => {
       const statsRes = await db.query(
         `SELECT
           category,
-          COUNT(*) FILTER (WHERE type = 'debit' AND status = 'completed') as count,
-          COALESCE(SUM(amount) FILTER (WHERE type = 'debit' AND status = 'completed'), 0) as total_spent
+          COUNT(*) FILTER (WHERE ${MESSAGE_DEBIT_SQL}) as count,
+          COALESCE(SUM(amount) FILTER (WHERE ${MESSAGE_DEBIT_SQL}), 0) as total_spent
          FROM public.wallet_transactions
          WHERE user_id = $1
          GROUP BY category`,
@@ -287,8 +288,8 @@ router.get("/summary", authenticate, async (req, res) => {
       const statsRes = await db.query(
         `SELECT
           category,
-          COUNT(*) FILTER (WHERE type = 'debit' AND status = 'completed') as count,
-          COALESCE(SUM(amount) FILTER (WHERE type = 'debit' AND status = 'completed'), 0) as total_spent
+          COUNT(*) FILTER (WHERE ${MESSAGE_DEBIT_SQL}) as count,
+          COALESCE(SUM(amount) FILTER (WHERE ${MESSAGE_DEBIT_SQL}), 0) as total_spent
          FROM public.wallet_transactions
          GROUP BY category`
       );
@@ -326,18 +327,9 @@ router.get("/summary", authenticate, async (req, res) => {
  * Returns list of message deductions and wallet transactions with filters
  * Allows Master Admin to view all clients or filter by client with client_username joined
  */
-router.get("/transactions", authenticate, async (req, res) => {
+router.get("/transactions", authenticate, requireBillingAccess, async (req, res) => {
   try {
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const targetClientId = req.headers["x-client-id"] || req.query.client_id;
-    const effectiveUserId = targetClientId || (!isMaster ? req.user?.id : null);
-
-    if (!isMaster) {
-      const uRes = await db.query("SELECT show_billing FROM public.users WHERE id = $1", [req.user?.id]);
-      if (uRes.rows[0] && uRes.rows[0].show_billing === false) {
-        return res.status(403).json({ error: "Billing dashboard is disabled for this account." });
-      }
-    }
+    const effectiveUserId = getScopeUserId(req);
     const { category, type, search, limit = 50, offset = 0 } = req.query;
 
     let whereClauses = [];
@@ -390,7 +382,10 @@ router.get("/transactions", authenticate, async (req, res) => {
       ORDER BY wt.created_at DESC 
       LIMIT $${pIdx} OFFSET $${pIdx + 1}
     `;
-    params.push(parseInt(limit) || 50, parseInt(offset) || 0);
+    params.push(
+      Math.min(Math.max(parseInt(limit, 10) || 50, 1), 500),
+      Math.max(parseInt(offset, 10) || 0, 0)
+    );
 
     const result = await db.query(query, params);
 
@@ -425,11 +420,13 @@ router.get("/admin/clients", authenticate, requireMasterAdmin, async (req, res) 
         u.role, 
         u.wallet_balance, 
         u.currency,
-        COALESCE(SUM(wt.amount) FILTER (WHERE wt.type = 'debit' AND wt.status = 'completed'), 0) AS total_spent,
-        COUNT(wt.id) FILTER (WHERE wt.type = 'debit' AND wt.status = 'completed') AS total_messages
+        COALESCE(SUM(wt.amount) FILTER (WHERE wt.type = 'debit' AND wt.status = 'completed' AND wt.recipient_phone IS NOT NULL), 0) AS total_spent,
+        COUNT(wt.id) FILTER (WHERE wt.type = 'debit' AND wt.status = 'completed' AND wt.recipient_phone IS NOT NULL) AS total_messages
       FROM public.users u
       LEFT JOIN public.wallet_transactions wt ON u.id = wt.user_id
       WHERE u.role NOT IN ('master_admin') AND LOWER(u.username) != 'piyushassudani'
+        -- Team logins spend from the owner's wallet; list one only if money is sitting in it
+        AND (u.parent_client_id IS NULL OR u.wallet_balance <> 0)
       GROUP BY u.id
       ORDER BY u.username ASC
     `);
@@ -440,10 +437,6 @@ router.get("/admin/clients", authenticate, requireMasterAdmin, async (req, res) 
   }
 });
 
-/**
- * POST /api/billing/recharge
- * Master Admin only: recharge funds for any client
- */
 /**
  * POST /api/billing/recharge
  * Master Admin can credit (add) or debit (deduct/reduce) funds from any client wallet
@@ -476,7 +469,7 @@ router.post("/recharge", authenticate, requireMasterAdmin, async (req, res) => {
     await clientConn.query("BEGIN");
 
     const userRes = await clientConn.query(
-      "SELECT id, username, wallet_balance FROM public.users WHERE id = $1 FOR UPDATE",
+      "SELECT id, username, role, wallet_balance, parent_client_id FROM public.users WHERE id = $1 FOR UPDATE",
       [user_id]
     );
 
@@ -485,7 +478,25 @@ router.post("/recharge", authenticate, requireMasterAdmin, async (req, res) => {
       return res.status(404).json({ error: "User account not found." });
     }
 
+    // Re-check under the row lock: two clicks can both pass the check above, but
+    // only one of them can hold this lock at a time.
+    if (idempotencyKey) {
+      const replay = await getIdempotentResponse(idempotencyKey, req.user?.id, "/api/billing/recharge", clientConn);
+      if (replay) {
+        await clientConn.query("ROLLBACK");
+        return res.status(replay.status).json(replay.body);
+      }
+    }
+
     const clientUser = userRes.rows[0];
+    if (isMasterAdmin(clientUser)) {
+      await clientConn.query("ROLLBACK");
+      return res.status(400).json({ error: "The master admin account sends without a wallet, so it cannot be recharged." });
+    }
+    if (clientUser.parent_client_id && action !== "deduct") {
+      await clientConn.query("ROLLBACK");
+      return res.status(400).json({ error: "This is a team login. Its messages are paid from the owner's wallet, so add the money there." });
+    }
     const currentBalance = parseFloat(clientUser.wallet_balance || 0);
 
     let newBalance;
@@ -520,8 +531,6 @@ router.post("/recharge", authenticate, requireMasterAdmin, async (req, res) => {
       [user_id, txType, adjustAmount, newBalance, defaultDesc]
     );
 
-    await clientConn.query("COMMIT");
-
     const responseBody = {
       message: isDeduct
         ? `Successfully deducted ₹${adjustAmount.toFixed(2)} from ${clientUser.username}! New balance is ₹${newBalance.toFixed(2)}.`
@@ -531,21 +540,19 @@ router.post("/recharge", authenticate, requireMasterAdmin, async (req, res) => {
       action: isDeduct ? "deduct" : "add",
     };
 
+    // Saved in the same transaction as the money, so a retry can never pay twice.
     if (idempotencyKey) {
-      await saveIdempotentResponse(idempotencyKey, req.user?.id, "/api/billing/recharge", 200, responseBody);
+      await saveIdempotentResponse(idempotencyKey, req.user?.id, "/api/billing/recharge", 200, responseBody, clientConn);
     }
+    await clientConn.query("COMMIT");
 
-    // Emit realtime Socket.io update
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("wallet_updated", {
-        user_id,
-        new_balance: newBalance,
-        amount: adjustAmount,
-        type: txType,
-        tx_id: txRes.rows[0]?.id,
-      });
-    }
+    emitToTenant(req.app.get("io"), user_id, "wallet_updated", {
+      user_id,
+      new_balance: newBalance,
+      amount: adjustAmount,
+      type: txType,
+      tx_id: txRes.rows[0]?.id,
+    });
 
     res.json(responseBody);
   } catch (err) {
@@ -567,7 +574,7 @@ router.get("/meta-pricing", authenticate, async (req, res) => {
     const { getUserMetaConfig } = require("../middleware/authMiddleware");
     const customConfig = await getUserMetaConfig(req);
 
-    const wabaId = customConfig?.wabaId || process.env.META_WABA_ID || "1803067844072238";
+    const wabaId = customConfig?.wabaId || process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || null;
     const token = customConfig?.token || process.env.META_ACCESS_TOKEN;
 
     let accountData = null;
@@ -586,14 +593,13 @@ router.get("/meta-pricing", authenticate, async (req, res) => {
       }
     }
 
-    // Official Meta India (91) Conversation Based Pricing schedule
+    // These are the platform's own per-message charges, not live Meta prices.
     res.json({
       country: "India (+91)",
       currency: "INR",
       rates: RATES,
-      source: "Official Meta Business WhatsApp Pricing Schedule",
-      last_verified: new Date().toISOString(),
-      account: accountData || { id: wabaId, name: "Assudanidevelopers" },
+      source: "Platform rate card",
+      account: accountData,
     });
   } catch (err) {
     console.error("Meta pricing error:", err);
@@ -604,5 +610,7 @@ router.get("/meta-pricing", authenticate, async (req, res) => {
 module.exports = router;
 module.exports.checkAndDeductMessageFund = checkAndDeductMessageFund;
 module.exports.refundMessageFund = refundMessageFund;
+module.exports.linkFundToMessage = linkFundToMessage;
+module.exports.getRate = getRate;
 module.exports.RATES = RATES;
 

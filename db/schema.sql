@@ -34,11 +34,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username));
 
--- Seed Default Admin User
-INSERT INTO users (username, password, role)
-VALUES 
-  ('admin', 'Qwerty@123&123%', 'admin')
-ON CONFLICT (username) DO NOTHING;
+-- No default login is seeded here. Create the first admin with scripts/seed_users.js.
 
 -- ============================================
 -- Contacts Table

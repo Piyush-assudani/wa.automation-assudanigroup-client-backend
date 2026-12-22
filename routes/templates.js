@@ -6,6 +6,9 @@ const fs = require("fs");
 const db = require("../db");
 const { getTemplates, createTemplate, deleteTemplate } = require("../services/metaApi");
 const { getUserMetaConfig, authenticate } = require("../middleware/authMiddleware");
+const { isMasterAdmin } = require("../services/tenancy");
+const path = require("path");
+const crypto = require("crypto");
 const { validateTemplatePolicy } = require("../services/metaPolicyGuard");
 
 // Enforce JWT authentication on all template operations
@@ -15,7 +18,7 @@ const upload = multer({
   storage: multer.diskStorage({
     destination: os.tmpdir(),
     filename: (req, file, cb) => {
-      cb(null, `${Date.now()}-${file.originalname}`);
+      cb(null, `${crypto.randomUUID()}${path.extname(file.originalname)}`);
     },
   }),
   limits: { fileSize: 16 * 1024 * 1024 },
@@ -43,7 +46,7 @@ router.get("/", async (req, res) => {
       const userChannelsRes = await db.query(
         `SELECT id, channel_name, phone_number_id, waba_id, access_token, display_phone_number, verified_name, is_default
          FROM public.user_whatsapp_channels
-         WHERE user_id = $1 OR user_id IN (SELECT parent_client_id FROM public.users WHERE id = $1)
+         WHERE user_id = $1
          ORDER BY is_default DESC, created_at ASC`,
         [effectiveUserId]
       ).catch(() => ({ rows: [] }));
@@ -75,8 +78,10 @@ router.get("/", async (req, res) => {
           displayPhone: specificChan.display_phone_number,
           verifiedName: specificChan.verified_name,
         });
+      } else {
+        return res.status(400).json({ error: "The selected sender number is no longer available." });
       }
-    } else if (userChannels.length > 0) {
+    } else if (targetChannelId !== "company" && userChannels.length > 0) {
       const seenWabas = new Set();
       for (const ch of userChannels) {
         if (ch.waba_id && ch.access_token && !seenWabas.has(ch.waba_id)) {
@@ -103,7 +108,7 @@ router.get("/", async (req, res) => {
           wabaId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID,
           token: process.env.META_ACCESS_TOKEN,
           displayPhone: process.env.COMPANY_WHATSAPP_NUMBER || process.env.META_DISPLAY_PHONE_NUMBER || "Platform Default",
-          verifiedName: "Assudanidevelopers",
+          verifiedName: "Company WhatsApp Central",
         });
       }
     }
@@ -339,7 +344,7 @@ router.post("/", upload.single("sampleFile"), async (req, res) => {
       fs.promises.unlink(req.file.path).catch(() => {});
     }
     console.error("❌ Create template error:", err.message);
-    res.status(500).json({ error: err.message || "Failed to create template on Meta Cloud." });
+    res.status(err.status || 500).json({ error: err.message || "Failed to create template on Meta Cloud." });
   }
 });
 
@@ -354,7 +359,18 @@ router.delete("/:name", async (req, res) => {
   const effectiveUserId = req.targetUserId || req.user?.id;
 
   try {
-    const customConfig = await getUserMetaConfig(req, senderChannelId).catch(() => null);
+    const customConfig = await getUserMetaConfig(req, senderChannelId);
+
+    // Templates on the shared company account are used by several clients
+    if (!customConfig && !isMasterAdmin(req.user)) {
+      const own = await db.query(
+        "SELECT 1 FROM public.client_templates WHERE user_id = $1 AND LOWER(template_name) = LOWER($2)",
+        [effectiveUserId, name]
+      );
+      if (own.rows.length === 0) {
+        return res.status(403).json({ error: "This template is shared by the platform, so only an administrator can delete it." });
+      }
+    }
 
     // 1. Delete template from Meta WhatsApp Cloud API
     let metaResult = null;
@@ -388,8 +404,8 @@ router.delete("/:name", async (req, res) => {
       meta: metaResult,
     });
   } catch (err) {
-    console.error("❌ Delete template error:", err);
-    res.status(500).json({ error: err.message || "Failed to delete template." });
+    console.error("❌ Delete template error:", err.message);
+    res.status(err.status || 500).json({ error: err.message || "Failed to delete template." });
   }
 });
 

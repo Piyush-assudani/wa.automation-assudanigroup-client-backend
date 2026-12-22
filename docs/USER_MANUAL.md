@@ -1,4 +1,4 @@
-# User Manual — Assudani WA Automations
+# User Manual — Assudani Connect
 
 ## 1. Getting Started
 1. **Sign In:** Open the web portal and log in with your assigned username and password. Use the eye icon in the password field to verify your input if needed.

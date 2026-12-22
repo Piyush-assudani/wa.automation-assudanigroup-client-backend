@@ -8,9 +8,35 @@ const { authenticate } = require("../middleware/authMiddleware");
 
 router.use(authenticate);
 
-const isValidUuid = (val) =>
-  typeof val === "string" &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
+const { isValidUuid, getScopeUserId, getOwnerUserId, loadOwned } = require("../services/tenancy");
+const { emitToTenant } = require("../services/realtime");
+
+/** Every /:id route goes through this: the list must belong to the caller's workspace. */
+router.param("id", async (req, res, next, id) => {
+  if (!isValidUuid(id)) return res.status(400).json({ error: "Invalid contact list ID format." });
+  try {
+    req.list = await loadOwned(db, "contact_lists", id, getScopeUserId(req));
+    if (!req.list) return res.status(404).json({ error: "Contact list not found." });
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Names we made up because the file had none must never replace a real one
+const UPSERT_CONTACT_SQL = `
+  ON CONFLICT (phone_number) DO UPDATE SET
+    name = CASE
+      WHEN contacts.user_id IS NOT NULL AND contacts.user_id IS DISTINCT FROM EXCLUDED.user_id THEN contacts.name
+      WHEN COALESCE(contacts.name, '') <> ''
+        AND (EXCLUDED.name IN ('', 'Unknown') OR EXCLUDED.name ~ '^Contact [0-9]{4}$') THEN contacts.name
+      ELSE EXCLUDED.name
+    END,
+    city = CASE
+      WHEN contacts.user_id IS NOT NULL AND contacts.user_id IS DISTINCT FROM EXCLUDED.user_id THEN contacts.city
+      ELSE COALESCE(NULLIF(EXCLUDED.city, ''), contacts.city)
+    END,
+    user_id = COALESCE(contacts.user_id, EXCLUDED.user_id)`;
 
 const parseCellPhone = (cell) => {
   if (cell === null || cell === undefined) return "";
@@ -33,6 +59,8 @@ const parseCellPhone = (cell) => {
     digits = "91" + digits.slice(1);
   } else if (digits.length === 10) {
     digits = "91" + digits;
+  } else if (digits.startsWith("00") && digits.length > 11) {
+    digits = digits.slice(2);
   }
   return digits;
 };
@@ -50,17 +78,7 @@ const upload = multer({
  */
 router.get("/", async (req, res) => {
   try {
-    const isMaster =
-      req.user?.role === "master_admin" ||
-      (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const targetClientId = req.headers["x-client-id"] || req.query.client_id;
-
-    let effectiveUserId = null;
-    if (isMaster && targetClientId && targetClientId !== "all") {
-      effectiveUserId = targetClientId;
-    } else if (!isMaster) {
-      effectiveUserId = req.targetUserId || req.user?.id;
-    }
+    const effectiveUserId = getScopeUserId(req);
 
     let whereClause = "";
     let params = [];
@@ -137,7 +155,8 @@ router.post("/", upload.single("file"), async (req, res) => {
     }
 
     // Step 1: Intelligent Auto-detection of Header Row and Column Indices
-    const PHONE_HEADER_REGEX = /(phone|mobile|whatsapp|wa|contact|number|num|cell|mob|tel|ph|calling|caller|kramank|durdwani)/i;
+    const PHONE_HEADER_REGEX = /(phone|mobile|whatsapp|\bwa\b|contact|number|\bnum\b|\bno\b|cell|\bmob\b|\btel\b|\bph\b|calling|caller|kramank|durdwani)/i;
+    const SERIAL_HEADER_REGEX = /^(s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|#|serial.*|roll.*|id)$/i;
     const NAME_HEADER_REGEX = /(name|customer|client|contact_name|person|full_name|fullname|first_name|naam|user|lead|party)/i;
     const CITY_HEADER_REGEX = /(city|location|state|district|address|town|region|shahar|place|pincode|zip)/i;
 
@@ -152,7 +171,10 @@ router.post("/", upload.single("file"), async (req, res) => {
       let pIdx = -1, nIdx = -1, cIdx = -1;
       row.forEach((cell, idx) => {
         const val = String(cell || "").toLowerCase().trim();
-        if (pIdx === -1 && PHONE_HEADER_REGEX.test(val)) pIdx = idx;
+        // A header is a short label. This row is data if the cell is itself a phone number.
+        if (!val || SERIAL_HEADER_REGEX.test(val) || parseCellPhone(cell).length >= 10) return;
+        const saysName = /name|naam/.test(val); // "Contact Name" is a name, not a phone number
+        if (pIdx === -1 && !saysName && PHONE_HEADER_REGEX.test(val)) pIdx = idx;
         else if (nIdx === -1 && NAME_HEADER_REGEX.test(val)) nIdx = idx;
         else if (cIdx === -1 && CITY_HEADER_REGEX.test(val)) cIdx = idx;
       });
@@ -167,6 +189,10 @@ router.post("/", upload.single("file"), async (req, res) => {
 
     // Step 2: Content-based Auto-detection if headers were missing or ambiguous
     const sampleRows = rows.slice(headerRowIdx !== -1 ? headerRowIdx + 1 : 0, 35);
+    // Trust the header only if that column really holds phone numbers
+    const holdsPhones = (idx) =>
+      sampleRows.some((row) => Array.isArray(row) && /^\d{10,15}$/.test(parseCellPhone(row[idx])));
+    if (phoneIdx !== -1 && sampleRows.length > 0 && !holdsPhones(phoneIdx)) phoneIdx = -1;
     if (phoneIdx === -1) {
       const colPhoneCounts = [];
       sampleRows.forEach((row) => {
@@ -255,16 +281,21 @@ router.post("/", upload.single("file"), async (req, res) => {
     }
     const uniqueContacts = Array.from(uniqueMap.values());
 
-    const effectiveUserId = req.targetUserId || req.user?.id || null;
-    const listResult = await db.query(
+    const effectiveUserId = getOwnerUserId(req);
+    // All or nothing: a failure half way must not leave a partly filled list behind
+    const client = await db.getClient();
+    let list;
+    let addedCount = 0;
+    try {
+      await client.query("BEGIN");
+      const listResult = await client.query(
       `INSERT INTO contact_lists (name, file_url, user_id) VALUES ($1, $2, $3) RETURNING *`,
       [name.trim().slice(0, 255), fileUrl, effectiveUserId]
     );
-    const list = listResult.rows[0];
+    list = listResult.rows[0];
 
     // High-speed Batched Bulk Insert in chunks of 500
     const BATCH_SIZE = 500;
-    let addedCount = 0;
     for (let i = 0; i < uniqueContacts.length; i += BATCH_SIZE) {
       const chunk = uniqueContacts.slice(i, i + BATCH_SIZE);
       const phones = chunk.map((c) => c.phone);
@@ -276,10 +307,7 @@ router.post("/", upload.single("file"), async (req, res) => {
         WITH inserted AS (
           INSERT INTO public.contacts (phone_number, name, city, user_id)
           SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::uuid[])
-          ON CONFLICT (phone_number) DO UPDATE SET 
-            name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
-            city = COALESCE(NULLIF(EXCLUDED.city, ''), contacts.city),
-            user_id = COALESCE(contacts.user_id, EXCLUDED.user_id)
+          ${UPSERT_CONTACT_SQL}
           RETURNING id
         )
         INSERT INTO public.contact_list_members (list_id, contact_id)
@@ -287,8 +315,15 @@ router.post("/", upload.single("file"), async (req, res) => {
         ON CONFLICT DO NOTHING
         RETURNING contact_id;
       `;
-      const result = await db.query(batchQuery, [phones, names, cities, userIds, list.id]);
-      addedCount += result.rowCount || chunk.length;
+      const result = await client.query(batchQuery, [phones, names, cities, userIds, list.id]);
+      addedCount += result.rowCount;
+    }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
 
     const payload = {
@@ -300,10 +335,7 @@ router.post("/", upload.single("file"), async (req, res) => {
     };
 
     // Real-time Socket.IO Broadcast to all connected clients & dashboards
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("contact_list_created", { list: payload });
-    }
+    emitToTenant(req.app.get("io"), effectiveUserId, "contact_list_created", { list: payload });
 
     res.status(201).json({
       message: "Contact list saved successfully",
@@ -311,7 +343,7 @@ router.post("/", upload.single("file"), async (req, res) => {
     });
   } catch (err) {
     console.error("❌ Contact list creation error:", err);
-    res.status(500).json({ error: "Failed to process contact list upload: " + (err.message || "") });
+    res.status(500).json({ error: "Failed to process contact list upload. Nothing was saved, please try again." });
   }
 });
 
@@ -326,7 +358,7 @@ router.post("/manual", express.json(), async (req, res) => {
       return res.status(400).json({ error: "List name is required" });
     }
 
-    const effectiveUserId = req.targetUserId || req.user?.id || null;
+    const effectiveUserId = getOwnerUserId(req);
     const listResult = await db.query(
       `INSERT INTO contact_lists (name, user_id) VALUES ($1, $2) RETURNING *`,
       [name.trim().slice(0, 255), effectiveUserId]
@@ -340,10 +372,7 @@ router.post("/manual", express.json(), async (req, res) => {
       created_at: listResult.rows[0].created_at,
     };
 
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("contact_list_created", { list: payload });
-    }
+    emitToTenant(req.app.get("io"), effectiveUserId, "contact_list_created", { list: payload });
 
     res.status(201).json({
       message: "Empty contact list created successfully",
@@ -363,9 +392,6 @@ router.get("/:id/contacts", async (req, res) => {
   try {
     const { id } = req.params;
 
-    if (!isValidUuid(id)) {
-      return res.status(400).json({ error: "Invalid contact list ID format." });
-    }
 
     const result = await db.query(
       `SELECT c.id, c.phone_number, c.name, c.city, c.created_at,
@@ -400,9 +426,6 @@ router.post("/:id/contacts", async (req, res) => {
   try {
     const { id: list_id } = req.params;
 
-    if (!isValidUuid(list_id)) {
-      return res.status(400).json({ error: "Invalid contact list ID format." });
-    }
 
     const { name, phone_number, city } = req.body || {};
 
@@ -417,15 +440,12 @@ router.post("/:id/contacts", async (req, res) => {
 
     const safeName = (typeof name === "string" ? name.trim().slice(0, 255) : "") || "Unknown";
     const safeCity = typeof city === "string" ? city.trim().slice(0, 255) : "";
-    const effectiveUserId = req.targetUserId || req.user?.id || null;
+    const effectiveUserId = req.list.user_id;
 
     const contactResult = await db.query(
       `INSERT INTO contacts (phone_number, name, city, user_id)
        VALUES ($1, $2, $3, $4)
-       ON CONFLICT (phone_number) DO UPDATE SET 
-         name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
-         city = COALESCE(NULLIF(EXCLUDED.city, ''), contacts.city),
-         user_id = COALESCE(contacts.user_id, EXCLUDED.user_id)
+       ${UPSERT_CONTACT_SQL}
        RETURNING id`,
       [cleanedPhone, safeName, safeCity, effectiveUserId]
     );
@@ -451,9 +471,6 @@ router.delete("/:id/not-on-whatsapp", async (req, res) => {
   try {
     const { id } = req.params;
 
-    if (!isValidUuid(id)) {
-      return res.status(400).json({ error: "Invalid contact list ID format." });
-    }
 
     // Find all contact IDs in this list that have undeliverable messages
     const findResult = await db.query(
@@ -491,32 +508,13 @@ router.delete("/:id/not-on-whatsapp", async (req, res) => {
       [id, contactIds]
     );
 
-    // Also remove contacts that have no remaining contact list associations and delete their messages
-    await db.query(
-      `DELETE FROM messages
-       WHERE contact_id = ANY($1::uuid[])
-         AND contact_id NOT IN (SELECT contact_id FROM contact_list_members)`,
-      [contactIds]
-    ).catch(() => {});
-
-    const deletedContacts = await db.query(
-      `DELETE FROM contacts
-       WHERE id = ANY($1::uuid[])
-         AND id NOT IN (SELECT contact_id FROM contact_list_members)
-       RETURNING id`,
-      [contactIds]
-    ).catch(() => ({ rowCount: 0 }));
-
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("contact_list_updated", { id, deleted_count: contactIds.length });
-    }
+    // The contacts themselves stay, so chat history and past campaign reports remain complete
+    emitToTenant(req.app.get("io"), req.list.user_id, "contact_list_updated", { id, deleted_count: contactIds.length });
 
     res.json({
       success: true,
       message: `Successfully removed ${contactIds.length} 'Not on WhatsApp' contacts from this list.`,
       deleted_count: contactIds.length,
-      purged_contacts: deletedContacts.rowCount || 0,
     });
   } catch (err) {
     console.error("❌ Bulk delete not-on-whatsapp error:", err);
@@ -532,22 +530,26 @@ router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
 
-    if (!isValidUuid(id)) {
-      return res.status(400).json({ error: "Invalid contact list ID format." });
+
+    const waiting = await db.query(
+      `SELECT name FROM campaigns
+       WHERE (contact_list_id = $1 OR $1 = ANY(contact_list_ids))
+         AND status IN ('scheduled', 'processing', 'in_progress') LIMIT 1`,
+      [id]
+    );
+    if (waiting.rows[0]) {
+      return res.status(409).json({
+        error: `This list is used by the campaign "${waiting.rows[0].name}", which is scheduled or still sending.`,
+      });
     }
 
-    // Remove members from list association first
-    await db.query(`DELETE FROM contact_list_members WHERE list_id = $1`, [id]);
     const result = await db.query(`DELETE FROM contact_lists WHERE id = $1 RETURNING id`, [id]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Contact list not found." });
     }
 
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("contact_list_deleted", { id });
-    }
+    emitToTenant(req.app.get("io"), req.list.user_id, "contact_list_deleted", { id });
 
     res.json({ message: "Contact list deleted successfully" });
   } catch (err) {

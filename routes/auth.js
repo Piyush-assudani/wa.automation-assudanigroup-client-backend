@@ -3,7 +3,7 @@ const router = express.Router();
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const db = require("../db");
-const { JWT_SECRET } = require("../middleware/authMiddleware");
+const { JWT_SECRET, loadSessionUser, invalidateSession } = require("../middleware/authMiddleware");
 
 /**
  * POST /api/auth/login
@@ -53,6 +53,10 @@ router.post("/login", async (req, res) => {
       return res.status(401).json({ error: "Invalid username or password." });
     }
 
+    invalidateSession();
+    const session = await loadSessionUser({ id: user.id });
+    if (session.error) return res.status(403).json({ error: session.error });
+
     const token = jwt.sign(
       {
         id: user.id,
@@ -60,7 +64,7 @@ router.post("/login", async (req, res) => {
         role: user.role,
         parent_client_id: user.parent_client_id || null,
         whatsapp_mode: user.whatsapp_mode || "company",
-        show_billing: user.show_billing !== false,
+        show_billing: session.user.show_billing,
       },
       JWT_SECRET,
       { expiresIn: "30d" }
@@ -77,7 +81,7 @@ router.post("/login", async (req, res) => {
         whatsapp_mode: user.whatsapp_mode || "company",
         meta_display_phone_number: user.meta_display_phone_number || null,
         has_personal_meta: !!(user.meta_phone_number_id && user.meta_access_token),
-        show_billing: user.show_billing !== false,
+        show_billing: session.user.show_billing,
       },
     });
   } catch (error) {
@@ -95,6 +99,12 @@ router.put("/profile", async (req, res) => {
 
   if (!currentUsername || !currentPassword || !newUsername || !newPassword) {
     return res.status(400).json({ error: "All profile fields are required." });
+  }
+  if (![currentUsername, currentPassword, newUsername, newPassword].every((v) => typeof v === "string" && v.trim())) {
+    return res.status(400).json({ error: "All profile fields are required." });
+  }
+  if (newPassword.trim().length < 8) {
+    return res.status(400).json({ error: "New password must be at least 8 characters." });
   }
 
   try {
@@ -119,6 +129,14 @@ router.put("/profile", async (req, res) => {
       return res.status(401).json({ error: "Current credentials do not match." });
     }
 
+    // Usernames are matched ignoring case at login, so they must be unique ignoring case too.
+    // Without this, a client could take over another account's name by changing its capitals.
+    const taken = await db.query(
+      "SELECT id FROM users WHERE LOWER(TRIM(username)) = LOWER($1) AND id <> $2",
+      [newUsername.trim(), user.id]
+    );
+    if (taken.rows.length > 0) return res.status(400).json({ error: "Username already exists." });
+
     const newHashedPassword = await bcrypt.hash(newPassword.trim(), 10);
 
     await db.query(
@@ -126,9 +144,10 @@ router.put("/profile", async (req, res) => {
       [newUsername.trim(), newHashedPassword, newPassword.trim(), user.id]
     );
 
+    invalidateSession();
     res.json({ message: "Profile updated successfully." });
   } catch (error) {
-    console.error("Profile update error:", error);
+    console.error("Profile update error:", error.message);
     if (error.code === "23505") {
       return res.status(400).json({ error: "Username already exists." });
     }

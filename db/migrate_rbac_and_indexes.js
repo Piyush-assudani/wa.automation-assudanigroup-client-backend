@@ -179,6 +179,24 @@ async function runRbacAndIndexMigration() {
 
     CREATE INDEX IF NOT EXISTS idx_messages_sender_phone_id ON public.messages(sender_phone_number_id);
     CREATE INDEX IF NOT EXISTS idx_campaigns_sender_channel ON public.campaigns(sender_channel_id);
+
+    -- ============================================
+    -- 5. Message ownership & full campaign settings
+    --    (additive only: existing rows are never rewritten or removed)
+    -- ============================================
+    ALTER TABLE public.messages
+      ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES public.users(id) ON DELETE SET NULL;
+
+    ALTER TABLE public.campaigns
+      ADD COLUMN IF NOT EXISTS language_code VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS contact_list_ids UUID[],
+      ADD COLUMN IF NOT EXISTS batch_size INTEGER,
+      ADD COLUMN IF NOT EXISTS skip_already_sent BOOLEAN DEFAULT false,
+      ADD COLUMN IF NOT EXISTS max_consecutive_failures INTEGER DEFAULT 3,
+      ADD COLUMN IF NOT EXISTS template_category VARCHAR(50);
+
+    CREATE INDEX IF NOT EXISTS idx_messages_user_contact ON public.messages(user_id, contact_id);
+    CREATE INDEX IF NOT EXISTS idx_wallet_tx_message ON public.wallet_transactions(message_id);
   `;
 
   await db.query(sql);

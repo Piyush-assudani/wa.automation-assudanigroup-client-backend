@@ -1,597 +1,335 @@
 const db = require("../db");
 const { sendTemplateMessage } = require("./metaApi");
-const { checkAndDeductMessageFund, refundMessageFund } = require("../routes/billing");
-
-let bullmqAvailable = false;
-let Queue, Worker;
-
-
-try {
-  const bullmq = require("bullmq");
-  Queue = bullmq.Queue;
-  Worker = bullmq.Worker;
-  bullmqAvailable = true;
-} catch (err) {
-  console.warn("⚠️  BullMQ not available, using in-memory queue fallback");
-}
-
-
-
-
+const { emitToTenant } = require("./realtime");
+const { checkAndDeductMessageFund, refundMessageFund, linkFundToMessage } = require("../routes/billing");
 
 let campaignQueue = null;
 let campaignWorker = null;
 
-const activeCampaigns = new Set();
-const pausedCampaigns = new Set();
+/**
+ * Campaigns this process is sending right now: id -> { stop }.
+ * An entry stays until the loop has really ended, so a campaign that was paused
+ * and instantly resumed can never have two loops messaging the same people.
+ */
+const runs = new Map();
 
-const isCampaignActive = (campaignId) => activeCampaigns.has(String(campaignId));
+const isCampaignBusy = (id) => runs.has(String(id));
+const isCampaignActive = (id) => runs.has(String(id)) && !runs.get(String(id)).stop;
 
-const pauseCampaign = (campaignId) => {
-  const strId = String(campaignId);
-  pausedCampaigns.add(strId);
-  activeCampaigns.delete(strId);
+/** Claims a campaign before any async work. Returns false when it is already running. */
+const reserveCampaign = (id) => {
+  const key = String(id);
+  if (runs.has(key)) return false;
+  runs.set(key, { stop: false });
+  return true;
 };
+const releaseCampaign = (id) => runs.delete(String(id));
 
-const resumeCampaignState = (campaignId) => {
-  const strId = String(campaignId);
-  pausedCampaigns.delete(strId);
-  activeCampaigns.add(strId);
+const pauseCampaign = (id) => {
+  const run = runs.get(String(id));
+  if (run) run.stop = true;
+  return !!run;
 };
-
-const initBullMQ = (io) => {
-  if (!bullmqAvailable || process.env.USE_REDIS !== "true") {
-    console.log("ℹ️ BullMQ/Redis disabled (set USE_REDIS=true to enable). Using in-memory queue fallback.");
-    bullmqAvailable = false;
-    return false;
-  }
-
-  try {
-    const IORedis = require("ioredis");
-    const connection = new IORedis(process.env.REDIS_URL || "redis://localhost:6379", {
-      maxRetriesPerRequest: null,
-      retryStrategy: () => null, 
-    });
-
-    connection.on("error", (err) => {
-      console.warn("⚠️ Redis connection error (will fallback to in-memory):", err.message);
-      bullmqAvailable = false;
-    });
-
-    campaignQueue = new Queue("campaign-messages", { connection });
-
-    campaignWorker = new Worker(
-      "campaign-messages",
-      async (job) => {
-        const { to, templateName, languageCode, campaignId, contactId, mediaId, mediaType, mediaUrl, senderPhoneId, senderPhone } = job.data;
-
-        let components = [];
-        if (mediaType && (mediaId || mediaUrl)) {
-          const cleanMediaType = mediaType.toLowerCase();
-          components.push({
-            type: "header",
-            parameters: [
-              {
-                type: cleanMediaType,
-                [cleanMediaType]: mediaId ? { id: mediaId } : { link: mediaUrl },
-              },
-            ],
-          });
-        }
-        
-        if (job.data.bodyParams && job.data.bodyParams.length > 0) {
-          components.push({
-            type: "body",
-            parameters: job.data.bodyParams
-          });
-        }
-
-        const result = await sendTemplateMessage(to, templateName, languageCode, components, job.data.customMetaConfig || null);
-
-        const msgRes = await db.query(
-          `INSERT INTO messages (campaign_id, contact_id, direction, message_body, media_url, meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
-           VALUES ($1, $2, 'outbound', $3, $4, $5, $6, $7, NOW(), $8, $9)
-           RETURNING *`,
-          [
-            campaignId,
-            contactId,
-            `[Template: ${templateName}]`,
-            mediaUrl || null,
-            result.messageId || null,
-            result.success ? "sent" : "failed",
-            result.success ? null : (result.error || "Failed to send template message via Meta API"),
-            senderPhoneId || null,
-            senderPhone || null,
-          ]
-        );
-        const savedMsg = msgRes.rows[0];
-
-        const campRes = await db.query("SELECT user_id FROM campaigns WHERE id = $1", [campaignId]);
-        const campaignOwnerId = campRes.rows[0]?.user_id || null;
-
-        if (campaignOwnerId) {
-          await db.query(
-            `UPDATE contacts SET user_id = $1 WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
-            [campaignOwnerId, contactId]
-          );
-        }
-
-        if (result.success) {
-          await db.query(
-            `UPDATE campaigns SET total_sent = total_sent + 1 WHERE id = $1`,
-            [campaignId]
-          );
-        }
-
-        if (io) {
-          io.emit("campaign_progress", {
-            campaignId,
-            phone: to,
-            sender_phone: senderPhone || null,
-            sender_phone_id: senderPhoneId || null,
-            success: result.success,
-            error: result.error || null,
-          });
-
-          io.emit("new_message", {
-            id: savedMsg?.id,
-            contact_id: contactId,
-            contact_phone: to,
-            sender_phone_number: senderPhone || null,
-            sender_phone_number_id: senderPhoneId || null,
-            contact_name: null,
-            contact_user_id: campaignOwnerId,
-            direction: "outbound",
-            message_body: `[Template: ${templateName}]`,
-            media_url: mediaUrl,
-            meta_message_id: result.messageId,
-            status: result.success ? "sent" : "failed",
-            timestamp: savedMsg?.timestamp || new Date().toISOString(),
-          });
-        }
-
-        return result;
-      },
-      {
-        connection,
-        limiter: {
-          max: 1,
-          duration: 2000, 
-        },
-      }
-    );
-
-    campaignWorker.on("failed", (job, err) => {
-      console.error(`❌ Campaign job ${job.id} failed:`, err.message);
-    });
-
-    console.log("✅ BullMQ campaign worker initialized");
-    return true;
-  } catch (err) {
-    console.warn("⚠️  Redis connection failed, falling back to in-memory queue:", err.message);
-    bullmqAvailable = false;
-    return false;
-  }
-};
-
-
-
-
 
 const isFatalPaymentOrAccountError = (result) => {
-  const code = Number(result?.errorCode);
-  if ([131042, 131031, 190, 10, 131045].includes(code)) {
-    return true;
-  }
+  if ([131042, 131031, 190, 10, 131045].includes(Number(result?.errorCode))) return true;
   const msg = String(result?.error || "").toLowerCase();
-  return (
-    msg.includes("payment") ||
-    msg.includes("billing") ||
-    msg.includes("paid message account") ||
-    msg.includes("business eligibility") ||
-    msg.includes("account locked") ||
-    msg.includes("account has been locked") ||
-    msg.includes("account is locked") ||
-    msg.includes("insufficient") ||
-    msg.includes("credit line") ||
-    msg.includes("session has expired") ||
-    msg.includes("token expired") ||
-    msg.includes("oauthexception") ||
-    msg.includes("account suspended") ||
-    msg.includes("account disabled")
-  );
+  return [
+    "payment", "billing", "paid message account", "business eligibility", "account locked",
+    "account has been locked", "account is locked", "insufficient", "credit line", "session has expired",
+    "token expired", "oauthexception", "account suspended", "account disabled",
+  ].some((part) => msg.includes(part));
 };
 
 const isNonWhatsAppError = (result) => {
-  const code = Number(result?.errorCode);
-  if (code === 131026) return true;
+  if (Number(result?.errorCode) === 131026) return true;
   const msg = String(result?.error || "").toLowerCase();
   return msg.includes("undeliverable") || msg.includes("not on whatsapp") || msg.includes("131026");
 };
 
-const emitPausedState = async (campaignId, io, reason, message) => {
-  const strCampaignId = String(campaignId);
-  activeCampaigns.delete(strCampaignId);
-  pausedCampaigns.delete(strCampaignId);
-  await db.query("UPDATE campaigns SET status = 'paused' WHERE id = $1", [campaignId]).catch(() => {});
-  if (io) {
-    io.emit("campaign_status_changed", {
-      campaignId,
-      status: "paused",
-      reason: reason || "manual",
-      message: message || "Campaign paused.",
+const setStatus = async (campaign, io, status, extra = {}) => {
+  await db.query("UPDATE campaigns SET status = $1 WHERE id = $2", [status, campaign.id]);
+  emitToTenant(io, campaign.user_id, "campaign_status_changed", { campaignId: campaign.id, status, ...extra });
+};
+
+const buildHeader = (mediaType, mediaId, mediaUrl) => {
+  if (!mediaType || !(mediaId || mediaUrl)) return [];
+  const type = mediaType.toLowerCase();
+  return [{ type: "header", parameters: [{ type, [type]: mediaId ? { id: mediaId } : { link: mediaUrl } }] }];
+};
+
+/**
+ * Sends one campaign message: opt-out check, wallet debit, send, save, refund on failure.
+ * Pass `existingMessageId` to retry a failed message in place.
+ */
+const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
+  const { campaign, templateName, languageCode, header, mediaUrl, config, senderPhoneId, senderPhone, category, io } = ctx;
+  const { to, contactId, bodyParams } = message;
+
+  const save = async (status, metaId, error) => {
+    const result = existingMessageId
+      ? await db.query(
+          `UPDATE messages
+           SET status = $1, meta_message_id = $2, error_message = $3, timestamp = NOW(),
+               user_id = COALESCE(user_id, $4), sender_phone_number_id = $5, sender_phone_number = $6
+           WHERE id = $7 RETURNING *`,
+          [status, metaId, error, campaign.user_id, senderPhoneId, senderPhone, existingMessageId]
+        )
+      : await db.query(
+          `INSERT INTO messages (campaign_id, contact_id, user_id, direction, message_body, media_url,
+             meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
+           VALUES ($1, $2, $3, 'outbound', $4, $5, $6, $7, $8, NOW(), $9, $10)
+           RETURNING *`,
+          [
+            campaign.id, contactId, campaign.user_id, `[Template: ${templateName}]`, mediaUrl || null,
+            metaId, status, error, senderPhoneId, senderPhone,
+          ]
+        );
+    return result.rows[0];
+  };
+
+  const progress = (success, error) =>
+    emitToTenant(io, campaign.user_id, "campaign_progress", {
+      campaignId: campaign.id,
+      phone: to,
+      sender_phone: senderPhone,
+      sender_phone_id: senderPhoneId,
+      success,
+      error: error || null,
+    });
+
+  const contact = await db.query("SELECT is_opted_out FROM contacts WHERE id = $1", [contactId]);
+  if (contact.rows[0]?.is_opted_out) {
+    await save("failed", null, "Skipped: Recipient opted out of marketing (STOP)");
+    progress(false, "Recipient opted out (STOP)");
+    return { outcome: "skipped" };
+  }
+
+  let txId = null;
+  if (campaign.user_id) {
+    const fund = await checkAndDeductMessageFund(campaign.user_id, {
+      category,
+      recipientPhone: to,
+      campaignId: campaign.id,
+      customDescription: `Campaign "${campaign.name}" to ${to}`,
+    });
+    if (!fund.allowed) return { outcome: "no_funds", error: fund.error };
+    txId = fund.txId;
+    emitToTenant(io, campaign.user_id, "wallet_updated", {
+      user_id: campaign.user_id,
+      new_balance: fund.newBalance,
+      cost: fund.cost,
+      category,
+      type: "debit",
     });
   }
+
+  const refund = async (reason) => {
+    if (!txId) return;
+    await refundMessageFund(campaign.user_id, txId, reason);
+    emitToTenant(io, campaign.user_id, "wallet_updated", { user_id: campaign.user_id, type: "refund" });
+  };
+
+  let result;
+  try {
+    const components = [...header];
+    if (bodyParams?.length) components.push({ type: "body", parameters: bodyParams });
+    result = await sendTemplateMessage(to, templateName, languageCode, components, config);
+  } catch (err) {
+    result = { success: false, error: err.message || "Unexpected dispatch error" };
+  }
+
+  if (!result.success) await refund(result.error || "Meta dispatch failed");
+
+  // From here the message may already be on the customer's phone, so a database
+  // hiccup must not be recorded as a failed send: that would message them again.
+  let saved = null;
+  for (let attempt = 0; attempt < 3 && !saved; attempt++) {
+    try {
+      saved = await save(
+        result.success ? "sent" : "failed",
+        result.messageId || null,
+        result.success ? null : result.error || "Failed to send template message via Meta API"
+      );
+    } catch (err) {
+      console.error(`Could not save message to ${to} (attempt ${attempt + 1}):`, err.message);
+      if (attempt === 2) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+
+  if (result.success) {
+    await linkFundToMessage(txId, saved.id).catch((err) => console.error("Could not link wallet entry:", err.message));
+    await db
+      .query("UPDATE campaigns SET total_sent = total_sent + 1 WHERE id = $1", [campaign.id])
+      .catch((err) => console.error("Could not update campaign counter:", err.message));
+  }
+
+  require("../routes/dashboard").invalidateDashboardCache();
+  progress(result.success, result.error);
+  emitToTenant(io, campaign.user_id, "new_message", {
+    id: saved.id,
+    contact_id: contactId,
+    contact_phone: to,
+    sender_phone_number: senderPhone,
+    sender_phone_number_id: senderPhoneId,
+    contact_name: null,
+    contact_user_id: campaign.user_id,
+    direction: "outbound",
+    message_body: `[Template: ${templateName}]`,
+    media_url: mediaUrl,
+    meta_message_id: result.messageId,
+    status: saved.status,
+    timestamp: saved.timestamp,
+  });
+
+  return { outcome: result.success ? "sent" : "failed", result };
 };
+
+const createSendContext = (campaign, fields) => ({
+  campaign,
+  templateName: fields.templateName || campaign.template_name,
+  languageCode: fields.languageCode || campaign.language_code,
+  header: buildHeader(fields.mediaType, fields.mediaId, fields.mediaUrl),
+  mediaUrl: fields.mediaUrl || null,
+  config: fields.config || null,
+  senderPhoneId: fields.senderPhoneId || null,
+  senderPhone: fields.senderPhone || null,
+  category: fields.category || campaign.template_category || "marketing",
+  io: fields.io || null,
+});
 
 const processInMemory = async (
-  messages,
-  campaignId,
-  templateName,
-  languageCode,
-  io,
-  mediaId = null,
-  mediaType = null,
-  mediaUrl = null,
-  customMetaConfig = null,
-  senderPhoneId = null,
-  senderPhone = null,
-  options = {}
+  messages, campaignId, templateName, languageCode, io,
+  mediaId = null, mediaType = null, mediaUrl = null, customMetaConfig = null,
+  senderPhoneId = null, senderPhone = null, options = {}
 ) => {
-  const strCampaignId = String(campaignId);
-  const maxConsecutiveFailures = Number(options.maxConsecutiveFailures) > 0 ? Number(options.maxConsecutiveFailures) : 3;
-  const skipAlreadySentInCampaign = options.skipAlreadySentInCampaign !== false;
-  let consecutiveFailures = 0;
+  const id = String(campaignId);
+  if (!runs.has(id)) runs.set(id, { stop: false });
+  const run = runs.get(id);
+  const maxFailures = Number(options.maxConsecutiveFailures) > 0 ? Number(options.maxConsecutiveFailures) : 3;
+  let campaign = { id: campaignId, user_id: null, name: "Campaign" };
 
-  activeCampaigns.add(strCampaignId);
-  pausedCampaigns.delete(strCampaignId);
+  const pause = (reason, message) => setStatus(campaign, io, "paused", { reason, message });
 
-  await db.query("UPDATE campaigns SET status = 'in_progress' WHERE id = $1", [campaignId]).catch(() => {});
-  if (io) {
-    io.emit("campaign_status_changed", { campaignId, status: "in_progress" });
-  }
+  try {
+    const campRes = await db.query("SELECT * FROM campaigns WHERE id = $1", [campaignId]);
+    if (!campRes.rows[0]) return;
+    campaign = campRes.rows[0];
+    if (!run.stop) await setStatus(campaign, io, "in_progress");
 
-  const campRes = await db.query("SELECT user_id, name, contact_list_id FROM campaigns WHERE id = $1", [campaignId]);
-  const campaignOwnerId = campRes.rows[0]?.user_id || null;
-  const campaignName = campRes.rows[0]?.name || "Campaign";
-  const contactListId = campRes.rows[0]?.contact_list_id || null;
-
-  let components = [];
-  if (mediaType && (mediaId || mediaUrl)) {
-    const cleanMediaType = mediaType.toLowerCase();
-    components.push({
-      type: "header",
-      parameters: [
-        {
-          type: cleanMediaType,
-          [cleanMediaType]: mediaId ? { id: mediaId } : { link: mediaUrl },
-        },
-      ],
+    const ctx = createSendContext(campaign, {
+      templateName, languageCode, io, mediaId, mediaType, mediaUrl, config: customMetaConfig, senderPhoneId, senderPhone,
     });
-  }
+    let consecutiveFailures = 0;
 
-  for (let i = 0; i < messages.length; i++) {
-    // Check if campaign was requested to pause
-    if (pausedCampaigns.has(strCampaignId)) {
-      console.log(`⏸️ Campaign "${campaignName}" (${campaignId}) paused manually.`);
-      await emitPausedState(campaignId, io, "manual", `Campaign "${campaignName}" paused.`);
-      return;
-    }
+    for (let i = 0; i < messages.length; i++) {
+      if (run.stop) return await pause("manual", `Campaign "${campaign.name}" paused.`);
 
-    const { to, contactId, bodyParams } = messages[i];
-
-    // Hard guarantee: never send twice to a contact who already received this campaign
-    if (skipAlreadySentInCampaign) {
-      const alreadySentCheck = await db.query(
+      const message = messages[i];
+      const already = await db.query(
         `SELECT 1 FROM messages
-         WHERE campaign_id = $1 AND contact_id = $2 AND status IN ('sent', 'delivered', 'read')
-         LIMIT 1`,
-        [campaignId, contactId]
+         WHERE campaign_id = $1 AND contact_id = $2 AND status IN ('sent', 'delivered', 'read') LIMIT 1`,
+        [campaignId, message.contactId]
       );
-      if (alreadySentCheck.rows.length > 0) {
-        console.log(`⏩ Skipping ${to} - Already sent in campaign "${campaignName}".`);
-        continue;
-      }
-    }
+      if (already.rows.length > 0) continue;
 
-    // Check if contact has opted out (STOP)
-    const optCheck = await db.query("SELECT is_opted_out FROM contacts WHERE id = $1", [contactId]);
-    if (optCheck.rows[0]?.is_opted_out) {
-      console.log(`⏩ Skipping ${to} - Contact has opted out of marketing (STOP).`);
-      await db.query(
-        `INSERT INTO messages (campaign_id, contact_id, direction, message_body, media_url, meta_message_id, status, error_message, timestamp)
-         VALUES ($1, $2, 'outbound', $3, NULL, NULL, 'failed', 'Skipped: Recipient opted out of marketing (STOP)', NOW())`,
-        [campaignId, contactId, `[Template: ${templateName}]`]
-      );
-      if (io) {
-        io.emit("campaign_progress", {
-          campaignId,
-          phone: to,
-          success: false,
-          error: "Recipient opted out (STOP)",
-        });
-      }
-      continue;
-    }
+      const { outcome, result } = await sendCampaignMessage(ctx, message);
 
-    // Check & deduct per-message fund
-    let fundTxId = null;
-    if (campaignOwnerId) {
-      const fundCheck = await checkAndDeductMessageFund(campaignOwnerId, {
-        category: "marketing",
-        recipientPhone: to,
-        campaignId,
-        customDescription: `Campaign "${campaignName}" to ${to}`,
-      });
-
-      if (!fundCheck.allowed) {
-        const stopMsg = `Auto-paused: Wallet balance insufficient before sending to ${to}. Remaining recipients are safely unsent so you can resume after recharge.`;
-        console.warn(`⏸️ ${stopMsg}`);
-        await emitPausedState(campaignId, io, "insufficient_funds", stopMsg);
-        return;
-      }
-      fundTxId = fundCheck.txId;
-
-      if (io) {
-        io.emit("wallet_updated", {
-          user_id: campaignOwnerId,
-          new_balance: fundCheck.newBalance,
-          cost: fundCheck.cost,
-          category: "marketing",
-          type: "debit",
-        });
-      }
-    }
-    
-    let messageComponents = [...components];
-    if (bodyParams && bodyParams.length > 0) {
-      messageComponents.push({
-        type: "body",
-        parameters: bodyParams
-      });
-    }
-
-    try {
-      const result = await sendTemplateMessage(to, templateName, languageCode, messageComponents, customMetaConfig);
-
-      if (!result.success && campaignOwnerId && fundTxId) {
-        await refundMessageFund(campaignOwnerId, fundTxId, result.error || "Meta Dispatch Failed");
-        if (io) {
-          io.emit("wallet_updated", {
-            user_id: campaignOwnerId,
-            type: "refund",
-          });
-        }
-      }
-
-      const msgRes = await db.query(
-        `INSERT INTO messages (campaign_id, contact_id, direction, message_body, media_url, meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
-         VALUES ($1, $2, 'outbound', $3, $4, $5, $6, $7, NOW(), $8, $9)
-         RETURNING *`,
-        [
-          campaignId,
-          contactId,
-          `[Template: ${templateName}]`,
-          mediaUrl || null,
-          result.messageId || null,
-          result.success ? "sent" : "failed",
-          result.success ? null : (result.error || "Failed to send template message via Meta API"),
-          senderPhoneId || null,
-          senderPhone || null,
-        ]
-      );
-      const savedMsg = msgRes.rows[0];
-
-      if (campaignOwnerId) {
-        await db.query(
-          `UPDATE contacts SET user_id = $1 WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
-          [campaignOwnerId, contactId]
+      if (outcome === "no_funds") {
+        return await pause(
+          "insufficient_funds",
+          `Auto-paused: Wallet balance insufficient before sending to ${message.to}. Remaining recipients are safely unsent so you can resume after recharge.`
         );
       }
-
-      if (result.success) {
-        consecutiveFailures = 0;
-        await db.query(
-          `UPDATE campaigns SET total_sent = total_sent + 1 WHERE id = $1`,
-          [campaignId]
-        );
-      }
-
-      if (io) {
-        try {
-          const { invalidateDashboardCache } = require("../routes/dashboard");
-          invalidateDashboardCache();
-        } catch (e) {}
-
-        io.emit("campaign_progress", {
-          campaignId,
-          phone: to,
-          sender_phone: senderPhone || null,
-          sender_phone_id: senderPhoneId || null,
-          success: result.success,
-          error: result.error || null,
-        });
-
-        io.emit("new_message", {
-          id: savedMsg?.id,
-          contact_id: contactId,
-          contact_phone: to,
-          sender_phone_number: senderPhone || null,
-          sender_phone_number_id: senderPhoneId || null,
-          contact_name: null,
-          contact_user_id: campaignOwnerId,
-          direction: "outbound",
-          message_body: `[Template: ${templateName}]`,
-          media_url: mediaUrl,
-          meta_message_id: result.messageId,
-          status: result.success ? "sent" : "failed",
-          timestamp: savedMsg?.timestamp || new Date().toISOString(),
-        });
-      }
-
-      if (!result.success) {
+      if (outcome === "sent") consecutiveFailures = 0;
+      if (outcome === "failed") {
         if (isFatalPaymentOrAccountError(result)) {
-          const stopMsg = `Auto-paused due to Meta payment/account error: ${result.error || "Payment or auth issue"}. Remaining contacts are untouched so you can resume once resolved.`;
-          console.warn(`⏸️ ${stopMsg}`);
-          await emitPausedState(campaignId, io, "meta_payment_error", stopMsg);
-          return;
+          return await pause(
+            "meta_payment_error",
+            `Auto-paused due to Meta payment/account error: ${result.error || "Payment or auth issue"}. Remaining contacts are untouched so you can resume once resolved.`
+          );
         }
-        if (!isNonWhatsAppError(result)) {
-          consecutiveFailures += 1;
-          if (consecutiveFailures >= maxConsecutiveFailures) {
-            const stopMsg = `Auto-paused after ${consecutiveFailures} consecutive failures (latest: ${result.error || "Unknown error"}). You can resume and retry failed recipients when ready.`;
-            console.warn(`⏸️ ${stopMsg}`);
-            await emitPausedState(campaignId, io, "consecutive_failures", stopMsg);
-            return;
-          }
+        if (!isNonWhatsAppError(result) && ++consecutiveFailures >= maxFailures) {
+          return await pause(
+            "consecutive_failures",
+            `Auto-paused after ${consecutiveFailures} consecutive failures (latest: ${result.error || "Unknown error"}). You can resume and retry failed recipients when ready.`
+          );
         }
       }
-    } catch (error) {
-      console.error(`Error sending message to ${to}:`, error);
-      if (campaignOwnerId && fundTxId) {
-        await refundMessageFund(campaignOwnerId, fundTxId, error.message || "Unexpected dispatch error").catch(() => {});
-      }
-      await db.query(
-        `INSERT INTO messages (campaign_id, contact_id, direction, message_body, media_url, meta_message_id, status, error_message, timestamp, sender_phone_number_id, sender_phone_number)
-         VALUES ($1, $2, 'outbound', $3, $4, NULL, 'failed', $5, NOW(), $6, $7)`,
-        [
-          campaignId,
-          contactId,
-          `[Template: ${templateName}]`,
-          mediaUrl || null,
-          error.message || "Unexpected error while sending template message",
-          senderPhoneId || null,
-          senderPhone || null,
-        ]
-      ).catch(() => {});
 
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= maxConsecutiveFailures) {
-        const stopMsg = `Auto-paused after ${consecutiveFailures} consecutive errors (latest: ${error.message || "Unexpected error"}).`;
-        console.warn(`⏸️ ${stopMsg}`);
-        await emitPausedState(campaignId, io, "consecutive_failures", stopMsg);
-        return;
+      if (i < messages.length - 1) {
+        const delay = (i + 1) % 100 === 0 ? 500 : 100 + Math.floor(Math.random() * 100);
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
 
-    
-    if (i < messages.length - 1) {
-      // Ultra-fast turbo pacing: 100ms-200ms dynamic jitter (~5-10 msgs/sec), 500ms breather every 100 messages
-      if ((i + 1) % 100 === 0) {
-        console.log(`⚡ Campaign turbo pacing: 500ms breather after 100 messages (processed ${i + 1}/${messages.length})...`);
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      } else {
-        const dynamicDelay = 100 + Math.floor(Math.random() * 100);
-        await new Promise((resolve) => setTimeout(resolve, dynamicDelay));
-      }
+    const remaining = await require("./campaignService").countRemainingContacts(campaignId);
+    if (remaining > 0) {
+      await pause("batch_complete", `Batch complete! ${remaining} recipient(s) still remaining. Click Resume to continue.`);
+    } else {
+      await setStatus(campaign, io, "completed");
     }
-  }
-
-  // Finished this batch — check if more unsent/retryable contacts remain in the list
-  let remainingCount = 0;
-  if (contactListId) {
-    try {
-      const remRes = await db.query(
-        `SELECT COUNT(*)::int AS cnt
-         FROM contact_list_members clm
-         JOIN contacts c ON clm.contact_id = c.id
-         WHERE clm.list_id = $1
-           AND COALESCE(c.is_opted_out, false) = false
-           AND NOT EXISTS (
-             SELECT 1 FROM messages m
-             WHERE m.campaign_id = $2
-               AND m.contact_id = c.id
-               AND m.status IN ('sent', 'delivered', 'read')
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM messages m
-             WHERE m.campaign_id = $2
-               AND m.contact_id = c.id
-               AND m.status = 'failed'
-               AND (
-                 LOWER(COALESCE(m.error_message, '')) LIKE '%undeliverable%'
-                 OR LOWER(COALESCE(m.error_message, '')) LIKE '%not on whatsapp%'
-                 OR LOWER(COALESCE(m.error_message, '')) LIKE '%131026%'
-                 OR LOWER(COALESCE(m.error_message, '')) LIKE '%opted out%'
-               )
-           )`,
-        [contactListId, campaignId]
-      );
-      remainingCount = remRes.rows[0]?.cnt || 0;
-    } catch (e) {}
-  }
-
-  if (remainingCount > 0) {
-    await emitPausedState(
-      campaignId,
-      io,
-      "batch_complete",
-      `Batch complete! ${remainingCount} recipient(s) still remaining — click Resume to continue.`
-    );
-  } else {
-    activeCampaigns.delete(strCampaignId);
-    pausedCampaigns.delete(strCampaignId);
-    await db.query("UPDATE campaigns SET status = 'completed' WHERE id = $1", [campaignId]).catch(() => {});
-    if (io) {
-      io.emit("campaign_status_changed", { campaignId, status: "completed" });
-    }
+  } catch (err) {
+    console.error(`Campaign ${campaignId} stopped unexpectedly:`, err);
+    await pause("error", "Campaign paused because of a server error. Resume it to continue with the remaining recipients.").catch(() => {});
+  } finally {
+    runs.delete(id);
   }
 };
 
+const processCampaign = async (...args) => {
+  const [messages, campaignId, templateName, languageCode, io, ...rest] = args;
+  reserveCampaign(campaignId);
 
-
-
-
-const processCampaign = async (
-  messages,
-  campaignId,
-  templateName,
-  languageCode,
-  io,
-  mediaId = null,
-  mediaType = null,
-  mediaUrl = null,
-  customMetaConfig = null,
-  senderPhoneId = null,
-  senderPhone = null,
-  options = {}
-) => {
-  if (bullmqAvailable && campaignQueue) {
-    console.log(`📨 Enqueueing ${messages.length} messages via BullMQ`);
-    for (const msg of messages) {
-      await campaignQueue.add("send-template", {
-        to: msg.to,
-        contactId: msg.contactId,
-        templateName,
-        languageCode,
-        campaignId,
-        mediaId,
-        mediaType,
-        mediaUrl,
-        bodyParams: msg.bodyParams,
-        customMetaConfig,
-        senderPhoneId,
-        senderPhone,
-      });
+  if (campaignQueue) {
+    try {
+      await campaignQueue.add(
+        "run-campaign",
+        { messages, campaignId, templateName, languageCode, rest },
+        { attempts: 1, removeOnComplete: true, removeOnFail: 100 }
+      );
+      return;
+    } catch (err) {
+      console.warn("Queue unavailable, sending from this process instead:", err.message);
     }
-  } else {
-    console.log(`📨 Processing ${messages.length} messages in-memory`);
-    processInMemory(
-      messages,
-      campaignId,
-      templateName,
-      languageCode,
-      io,
-      mediaId,
-      mediaType,
-      mediaUrl,
-      customMetaConfig,
-      senderPhoneId,
-      senderPhone,
-      options
-    ).catch((err) => {
-      console.error("❌ In-memory campaign processing error:", err);
+  }
+  await processInMemory(messages, campaignId, templateName, languageCode, io, ...rest);
+};
+
+/**
+ * Optional Redis queue. It runs the same loop as the in-memory path, so wallet,
+ * opt-out and pause rules are identical in both modes.
+ */
+const initBullMQ = (io) => {
+  if (process.env.USE_REDIS !== "true") {
+    console.log("ℹ️ Redis queue disabled (USE_REDIS is not true). Campaigns run in this process.");
+    return false;
+  }
+  try {
+    const { Queue, Worker } = require("bullmq");
+    const IORedis = require("ioredis");
+    const connection = new IORedis(process.env.REDIS_URL || "redis://localhost:6379", {
+      maxRetriesPerRequest: null,
+      retryStrategy: () => null,
     });
+    connection.on("error", (err) => {
+      console.warn("⚠️ Redis connection error, campaigns will run in this process:", err.message);
+      campaignQueue = null;
+    });
+    campaignQueue = new Queue("campaign-runs", { connection });
+    campaignWorker = new Worker(
+      "campaign-runs",
+      ({ data }) =>
+        processInMemory(data.messages, data.campaignId, data.templateName, data.languageCode, io, ...data.rest),
+      { connection, concurrency: 5 }
+    );
+    campaignWorker.on("failed", (job, err) => console.error(`Campaign job ${job?.id} failed:`, err.message));
+    return true;
+  } catch (err) {
+    console.warn("⚠️ Redis queue unavailable, campaigns will run in this process:", err.message);
+    campaignQueue = null;
+    return false;
   }
 };
 
@@ -599,7 +337,11 @@ module.exports = {
   initBullMQ,
   processCampaign,
   processInMemory,
+  sendCampaignMessage,
+  createSendContext,
+  reserveCampaign,
+  releaseCampaign,
   pauseCampaign,
-  resumeCampaignState,
   isCampaignActive,
+  isCampaignBusy,
 };

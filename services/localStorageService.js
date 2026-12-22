@@ -52,7 +52,7 @@ async function uploadFileToServer(tempFilePath, folder = "library", resourceType
  * Stores a memory buffer onto the server's uploads directory.
  * @param {Buffer} buffer - Binary file buffer (e.g. from inbound WhatsApp webhook)
  * @param {string} folder - Subdirectory inside uploads (e.g. 'inbound')
- * @param {string} resourceType - 'image', 'video', 'audio', etc.
+ * @param {string} resourceType - a MIME type, or 'image', 'video', 'audio', etc.
  * @returns {Promise<string>} Public URL of the uploaded file on the server
  */
 async function uploadBufferToServer(buffer, folder = "inbound", resourceType = "auto") {
@@ -63,7 +63,15 @@ async function uploadBufferToServer(buffer, folder = "inbound", resourceType = "
     fs.mkdirSync(targetDir, { recursive: true });
   }
 
-  let ext = ".bin";
+  const MIME_EXT = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4", "video/3gpp": ".3gp",
+    "audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/amr": ".amr",
+    "application/pdf": ".pdf", "text/plain": ".txt", "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  };
+  let ext = MIME_EXT[String(resourceType).split(";")[0].trim()] || ".bin";
   if (resourceType === "image") ext = ".jpg";
   else if (resourceType === "video") ext = ".mp4";
   else if (resourceType === "audio") ext = ".ogg";
@@ -88,7 +96,8 @@ async function deleteFileFromServer(mediaUrl) {
     if (!mediaUrl || !mediaUrl.includes("/uploads/")) return;
     const parts = mediaUrl.split("/uploads/")[1];
     if (!parts) return;
-    const filePath = path.join(UPLOADS_ROOT, parts);
+    const filePath = path.resolve(UPLOADS_ROOT, parts);
+    if (!filePath.startsWith(UPLOADS_ROOT + path.sep)) return;
     if (fs.existsSync(filePath)) {
       await fs.promises.unlink(filePath);
     }

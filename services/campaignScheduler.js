@@ -1,132 +1,105 @@
 const db = require("../db");
-const { processCampaign } = require("./campaignProcessor");
-const { getTemplates } = require("./metaApi");
+const { emitToTenant } = require("./realtime");
+const { processCampaign, reserveCampaign, releaseCampaign, isCampaignBusy } = require("./campaignProcessor");
+const { fetchRemainingContacts, inspectTemplate, buildMessages, resolveCampaignSender } = require("./campaignService");
 
-let schedulerInterval = null;
+const TICK_MS = 30 * 1000;
+const GIVE_UP_AFTER_MS = 15 * 60 * 1000;
+let timer = null;
 
-const startCampaignScheduler = (io) => {
-  if (schedulerInterval) return;
-
-  console.log("⏱️ Starting Scheduled Campaigns Background Worker (running every 30s)...");
-
-  schedulerInterval = setInterval(async () => {
-    try {
-      // Find campaigns whose scheduled_at has arrived and are still 'scheduled'
-      const dueCampaigns = await db.query(`
-        SELECT c.*, u.whatsapp_mode, u.meta_phone_number_id, u.meta_access_token, u.meta_waba_id
-        FROM public.campaigns c
-        LEFT JOIN public.users u ON c.user_id = u.id
-        WHERE c.status = 'scheduled' AND c.scheduled_at <= NOW()
-        ORDER BY c.scheduled_at ASC
-        LIMIT 5;
-      `);
-
-      if (dueCampaigns.rows.length === 0) return;
-
-      for (const campaign of dueCampaigns.rows) {
-        console.log(`🚀 Dispatching scheduled campaign: "${campaign.name}" (ID: ${campaign.id})`);
-
-        // Mark as processing immediately so it is not picked up again
-        await db.query("UPDATE public.campaigns SET status = 'processing' WHERE id = $1", [campaign.id]);
-
-        try {
-          // Fetch contacts for this campaign's list
-          const membersResult = await db.query(
-            `SELECT DISTINCT c.id, c.phone_number, c.name, c.city
-             FROM contact_list_members clm
-             JOIN contacts c ON clm.contact_id = c.id
-             WHERE clm.list_id = $1`,
-            [campaign.contact_list_id]
-          );
-
-          if (membersResult.rows.length === 0) {
-            await db.query("UPDATE public.campaigns SET status = 'failed' WHERE id = $1", [campaign.id]);
-            continue;
-          }
-
-          // Template & param resolution
-          let resolvedLanguageCode = "en_US";
-          let paramCount = 0;
-          try {
-            const templates = await getTemplates();
-            const tpl = (templates || []).find((t) => t.name === campaign.template_name);
-            if (tpl) {
-              if (tpl.language) resolvedLanguageCode = tpl.language;
-              const bodyComponent = tpl.components?.find((c) => c.type === "BODY");
-              if (bodyComponent && bodyComponent.text) {
-                const matches = bodyComponent.text.match(/\{\{\d+\}\}/g);
-                if (matches) paramCount = new Set(matches).size;
-              }
-            }
-          } catch (e) {}
-
-          const messages = membersResult.rows.map((member) => {
-            const bodyParams = [];
-            if (paramCount >= 1) bodyParams.push({ type: "text", text: member.name || "Customer" });
-            if (paramCount >= 2) bodyParams.push({ type: "text", text: member.city || "Valued Client" });
-            for (let i = 2; i < paramCount; i++) bodyParams.push({ type: "text", text: "Update" });
-
-            return {
-              to: member.phone_number ? String(member.phone_number).replace(/\D/g, "") : "",
-              contactId: member.id,
-              bodyParams,
-            };
-          });
-
-          // Meta config resolution for sender
-          let customMetaConfig = null;
-          let senderPhoneId = campaign.sender_phone_number_id || null;
-          let senderPhone = campaign.sender_phone_number || null;
-
-          if (campaign.sender_channel_id) {
-            const chanRes = await db.query(
-              `SELECT phone_number_id, access_token, waba_id, display_phone_number, verified_name 
-               FROM public.user_whatsapp_channels WHERE id = $1`,
-              [campaign.sender_channel_id]
-            );
-            if (chanRes.rows.length > 0) {
-              const ch = chanRes.rows[0];
-              customMetaConfig = {
-                phoneId: ch.phone_number_id,
-                token: ch.access_token,
-                wabaId: ch.waba_id,
-              };
-              senderPhoneId = ch.phone_number_id;
-              senderPhone = ch.display_phone_number || ch.phone_number_id;
-            }
-          } else if (campaign.whatsapp_mode === "personal" && campaign.meta_phone_number_id && campaign.meta_access_token) {
-            customMetaConfig = {
-              phoneId: campaign.meta_phone_number_id,
-              token: campaign.meta_access_token,
-              wabaId: campaign.meta_waba_id,
-            };
-          }
-
-          await processCampaign(
-            messages,
-            campaign.id,
-            campaign.template_name,
-            resolvedLanguageCode,
-            io,
-            campaign.media_id,
-            campaign.media_type,
-            campaign.media_url,
-            customMetaConfig,
-            senderPhoneId,
-            senderPhone
-          );
-
-          console.log(`✅ Scheduled campaign "${campaign.name}" queued for dispatch!`);
-        } catch (dispatchErr) {
-          console.error(`❌ Failed dispatching scheduled campaign ${campaign.id}:`, dispatchErr);
-          await db.query("UPDATE public.campaigns SET status = 'failed' WHERE id = $1", [campaign.id]);
-        }
-      }
-    } catch (err) {
-      console.error("Scheduled campaigns worker error:", err.message);
-    }
-  }, 30000);
+const setStatus = async (io, campaign, status, message) => {
+  await db.query("UPDATE public.campaigns SET status = $1 WHERE id = $2", [status, campaign.id]);
+  emitToTenant(io, campaign.user_id, "campaign_status_changed", { campaignId: campaign.id, status, message });
 };
 
-module.exports = { startCampaignScheduler };
+const dispatch = async (io, campaign) => {
+  if (!reserveCampaign(campaign.id)) return;
+  let handedOver = false;
+  try {
+    const remaining = await fetchRemainingContacts(campaign.id);
+    if (remaining.length === 0) {
+      await setStatus(io, campaign, "failed", "The selected lists have no eligible recipients.");
+      return;
+    }
 
+    const sender = await resolveCampaignSender(campaign);
+    const template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
+    if (template.category && template.category !== campaign.template_category) {
+      await db.query("UPDATE public.campaigns SET template_category = $1 WHERE id = $2", [template.category, campaign.id]);
+    }
+
+    const batch = campaign.batch_size ? remaining.slice(0, campaign.batch_size) : remaining;
+    handedOver = true;
+    processCampaign(
+      buildMessages(batch, template.paramCount),
+      campaign.id,
+      campaign.template_name,
+      template.language || campaign.language_code || "en_US",
+      io,
+      campaign.media_id,
+      campaign.media_type,
+      campaign.media_url,
+      sender.config,
+      sender.phoneId,
+      sender.phone,
+      { maxConsecutiveFailures: campaign.max_consecutive_failures }
+    ).catch((err) => console.error(`Scheduled campaign ${campaign.id} error:`, err.message));
+  } catch (err) {
+    console.error(`Could not start scheduled campaign ${campaign.id}:`, err.message);
+    // Usually Meta or the network is briefly down: try again on the next tick, but not forever.
+    const overdue = Date.now() - new Date(campaign.scheduled_at).getTime();
+    if (overdue < GIVE_UP_AFTER_MS) await setStatus(io, campaign, "scheduled");
+    else await setStatus(io, campaign, "paused", `Could not start on schedule: ${err.message}. Resume it when ready.`);
+  } finally {
+    if (!handedOver) releaseCampaign(campaign.id);
+  }
+};
+
+/** Claims due campaigns atomically, so two server instances never send the same one. */
+const claimDueCampaigns = async () => {
+  const result = await db.query(`
+    UPDATE public.campaigns SET status = 'processing'
+    WHERE id IN (
+      SELECT id FROM public.campaigns
+      WHERE status = 'scheduled' AND scheduled_at <= NOW()
+      ORDER BY scheduled_at ASC LIMIT 5
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING *`);
+  return result.rows;
+};
+
+/** A restart ends the sending loop. Show such campaigns as paused so they can be resumed. */
+const pauseInterruptedCampaigns = async (io) => {
+  if (process.env.USE_REDIS === "true") return;
+  const stale = await db.query(`
+    SELECT c.id, c.user_id FROM public.campaigns c
+    WHERE c.status IN ('in_progress', 'processing')
+      AND GREATEST(c.created_at, COALESCE(c.scheduled_at, c.created_at)) < NOW() - INTERVAL '10 minutes'
+      AND NOT EXISTS (
+        SELECT 1 FROM public.messages m
+        WHERE m.campaign_id = c.id AND m.timestamp > NOW() - INTERVAL '10 minutes'
+      )`);
+  for (const campaign of stale.rows) {
+    if (isCampaignBusy(campaign.id)) continue;
+    await setStatus(io, campaign, "paused", "Sending was interrupted. Resume to continue with the remaining recipients.");
+  }
+};
+
+const tick = async (io) => {
+  try {
+    await pauseInterruptedCampaigns(io);
+    for (const campaign of await claimDueCampaigns()) await dispatch(io, campaign);
+  } catch (err) {
+    console.error("Campaign scheduler error:", err.message);
+  }
+};
+
+const startCampaignScheduler = (io) => {
+  if (timer || process.env.ENABLE_SCHEDULER === "false") return;
+  console.log("⏱️ Campaign scheduler started (checks every 30s)");
+  timer = setInterval(() => tick(io), TICK_MS);
+  timer.unref();
+};
+
+module.exports = { startCampaignScheduler, tick };

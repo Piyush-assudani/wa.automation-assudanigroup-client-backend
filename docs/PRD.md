@@ -1,7 +1,7 @@
-# Product Requirements Document (PRD) — Assudani WA Automations
+# Product Requirements Document (PRD) — Assudani Connect
 
 ## 1. Product Overview
-**Assudani WA Automations** is a multi-tenant SaaS platform for WhatsApp Cloud API marketing campaigns, template management, contact list segmentation, real-time two-way customer chat, and prepaid wallet billing.
+**Assudani Connect** is a multi-tenant SaaS platform for WhatsApp Cloud API marketing campaigns, template management, contact list segmentation, real-time two-way customer chat, and prepaid wallet billing.
 
 ## 2. Target Users & Roles (RBAC)
 - **Master Admin (`master_admin` / Owner):** Full platform governance, client workspace provisioning, wallet recharges/deductions, global analytics, system error logs, and database JSON backup exports.

@@ -1,25 +1,32 @@
 const express = require("express");
 const router = express.Router();
 const { getAccountHealth } = require("../services/metaApi");
+const { authenticate, getUserMetaConfig } = require("../middleware/authMiddleware");
+const brand = require("../config/brand");
 
-// In-memory cache for Meta Account Health (30s TTL to prevent hitting Meta rate limits)
-let accountHealthCache = null;
-let accountHealthCacheTime = 0;
+// Health per sender number (30s TTL to prevent hitting Meta rate limits)
+const healthCache = new Map();
 const HEALTH_CACHE_TTL = 30 * 1000;
 
 router.get("/health", (req, res) => {
   res.json({
     status: "ok",
-    app: "Assudani WA Automations",
-    credits: "Designed and Developed by Assudani Group & piyushassudani.in",
+    app: brand.name,
+    credits: brand.credits,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
 });
 
-router.get("/account-health", async (req, res) => {
-  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-  const accessToken = process.env.META_ACCESS_TOKEN;
+router.get("/account-health", authenticate, async (req, res) => {
+  let config;
+  try {
+    config = await getUserMetaConfig(req);
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.status ? err.message : "Failed to load account health." });
+  }
+  const phoneId = config?.phoneId || process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = config?.token || process.env.META_ACCESS_TOKEN;
 
   if (!phoneId || !accessToken) {
     return res.json({
@@ -33,19 +40,19 @@ router.get("/account-health", async (req, res) => {
   }
 
   const now = Date.now();
-  if (accountHealthCache && now - accountHealthCacheTime < HEALTH_CACHE_TTL) {
-    return res.json(accountHealthCache);
+  const cached = healthCache.get(phoneId);
+  if (cached && now - cached.time < HEALTH_CACHE_TTL) {
+    return res.json(cached.data);
   }
 
   try {
-    const result = await getAccountHealth();
+    const result = await getAccountHealth(phoneId, accessToken);
     if (result.success && result.data) {
       const data = {
         ...result.data,
         configured: true,
       };
-      accountHealthCache = data;
-      accountHealthCacheTime = now;
+      healthCache.set(phoneId, { data, time: now });
       return res.json(data);
     } else {
       return res.json({
@@ -60,7 +67,7 @@ router.get("/account-health", async (req, res) => {
     }
   } catch (err) {
     console.error("❌ Account health route error:", err.message);
-    if (accountHealthCache) return res.json(accountHealthCache);
+    if (cached) return res.json(cached.data);
     return res.json({
       status: "ERROR",
       quality_rating: "UNKNOWN",

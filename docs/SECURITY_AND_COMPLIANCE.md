@@ -1,4 +1,4 @@
-# Security & Compliance Architecture — Assudani WA Automations
+# Security & Compliance Architecture — Assudani Connect
 
 ## 1. Authentication & Authorization
 - **JWT Verification:** All protected routes require `Authorization: Bearer <token>` verified against a single shared `JWT_SECRET` in `backend/middleware/authMiddleware.js`.

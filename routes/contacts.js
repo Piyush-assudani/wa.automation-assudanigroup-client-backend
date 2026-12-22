@@ -5,9 +5,7 @@ const { authenticate, requireMasterAdmin } = require("../middleware/authMiddlewa
 
 router.use(authenticate);
 
-const isValidUuid = (val) =>
-  typeof val === "string" &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
+const { isValidUuid, getScopeUserId, contactAccessSql, messageAccessSql, loadContact, MASTER_USERNAME } = require("../services/tenancy");
 
 const cleanPhoneNumber = (raw) => {
   if (!raw) return "";
@@ -16,8 +14,23 @@ const cleanPhoneNumber = (raw) => {
     digits = "91" + digits.slice(1);
   } else if (digits.length === 10) {
     digits = "91" + digits;
+  } else if (digits.startsWith("00") && digits.length > 11) {
+    digits = digits.slice(2);
   }
   return digits;
+};
+
+/** Links a contact that belongs to another client to this client's own "Added manually" list. */
+const addToDefaultList = async (userId, contactId) => {
+  const name = "Added manually";
+  const found = await db.query("SELECT id FROM contact_lists WHERE user_id = $1 AND name = $2 LIMIT 1", [userId, name]);
+  const listId =
+    found.rows[0]?.id ||
+    (await db.query("INSERT INTO contact_lists (name, user_id) VALUES ($1, $2) RETURNING id", [name, userId])).rows[0].id;
+  await db.query(
+    "INSERT INTO contact_list_members (list_id, contact_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    [listId, contactId]
+  );
 };
 
 /**
@@ -27,56 +40,13 @@ const cleanPhoneNumber = (raw) => {
  */
 router.get("/", authenticate, async (req, res) => {
   try {
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const effectiveUserId = (isMaster && !req.headers["x-client-id"]) ? null : (req.targetUserId || req.user?.id);
-
+    const scopeUserId = getScopeUserId(req);
     let whereClause = "";
-    let params = [];
-
-    if (effectiveUserId) {
-      // Client view: strictly isolated to their own contacts OR contacts in their lists OR messaged in their campaigns
-      whereClause = `WHERE (
-        c.user_id = $1 
-        OR c.id IN (
-          SELECT clm.contact_id
-          FROM public.contact_list_members clm
-          JOIN public.contact_lists cl ON clm.list_id = cl.id
-          WHERE cl.user_id = $1
-        )
-        OR c.id IN (
-          SELECT DISTINCT m_sub.contact_id 
-          FROM public.messages m_sub 
-          JOIN public.campaigns cmp_sub ON m_sub.campaign_id = cmp_sub.id 
-          WHERE cmp_sub.user_id = $1
-        )
-      )`;
-      params.push(effectiveUserId);
-    } else {
-      // Master Admin global view: can view all, unassigned, or a selected client
-      const { scope, client_id } = req.query;
-      if (scope === "unassigned") {
-        whereClause = "WHERE c.user_id IS NULL";
-      } else if (scope === "assigned") {
-        whereClause = "WHERE c.user_id IS NOT NULL";
-      } else if (client_id && isValidUuid(client_id)) {
-        whereClause = `WHERE (
-          c.user_id = $1 
-          OR c.id IN (
-            SELECT clm.contact_id
-            FROM public.contact_list_members clm
-            JOIN public.contact_lists cl ON clm.list_id = cl.id
-            WHERE cl.user_id = $1
-          )
-          OR c.id IN (
-            SELECT DISTINCT m_sub.contact_id 
-            FROM public.messages m_sub 
-            JOIN public.campaigns cmp_sub ON m_sub.campaign_id = cmp_sub.id 
-            WHERE cmp_sub.user_id = $1
-          )
-        )`;
-        params.push(client_id);
-      }
-    }
+    if (scopeUserId) whereClause = `WHERE ${contactAccessSql("c", "$1::uuid")}`;
+    else if (req.query.scope === "unassigned") whereClause = "WHERE c.user_id IS NULL";
+    else if (req.query.scope === "assigned") whereClause = "WHERE c.user_id IS NOT NULL";
+    const params = scopeUserId ? [scopeUserId] : [];
+    const visible = (alias) => (scopeUserId ? `AND ${messageAccessSql(alias, "$1::uuid")}` : "");
 
     const result = await db.query(
       `SELECT
@@ -85,7 +55,7 @@ router.get("/", authenticate, async (req, res) => {
         c.name,
         c.created_at,
         c.user_id,
-        CASE WHEN LOWER(u.username) = 'piyushassudani' THEN NULL ELSE u.username END AS client_owner_name,
+        CASE WHEN LOWER(u.username) = '${MASTER_USERNAME}' THEN NULL ELSE u.username END AS client_owner_name,
         m.message_body as last_message,
         m.direction as last_message_direction,
         m.timestamp as last_message_time,
@@ -95,6 +65,7 @@ router.get("/", authenticate, async (req, res) => {
           WHERE m2.contact_id = c.id
             AND m2.direction = 'inbound'
             AND m2.status IS DISTINCT FROM 'read'
+            ${visible("m2")}
         ) as unread_count,
         (
           SELECT timestamp
@@ -102,20 +73,21 @@ router.get("/", authenticate, async (req, res) => {
           WHERE m3.contact_id = c.id
             AND m3.direction = 'inbound'
             AND m3.timestamp IS NOT NULL
+            ${visible("m3")}
           ORDER BY m3.timestamp DESC
           LIMIT 1
         ) as last_inbound_time
       FROM contacts c
       LEFT JOIN public.users u ON c.user_id = u.id
       LEFT JOIN LATERAL (
-        SELECT message_body, direction, timestamp
-        FROM messages
-        WHERE contact_id = c.id
-        ORDER BY timestamp DESC NULLS LAST
+        SELECT lm.message_body, lm.direction, lm.timestamp
+        FROM messages lm
+        WHERE lm.contact_id = c.id ${visible("lm")}
+        ORDER BY lm.timestamp DESC NULLS LAST
         LIMIT 1
       ) m ON true
       ${whereClause}
-      ORDER BY m.timestamp DESC NULLS LAST`,
+      ORDER BY m.timestamp DESC NULLS LAST, c.created_at DESC`,
       params
     );
     res.json(result.rows);
@@ -137,21 +109,20 @@ router.get("/:id", async (req, res) => {
       return res.status(400).json({ error: "Invalid contact ID format." });
     }
 
-    const result = await db.query(`SELECT * FROM contacts WHERE id = $1`, [id]);
-
-    if (result.rows.length === 0) {
+    const scopeUserId = getScopeUserId(req);
+    const contact = await loadContact(db, id, scopeUserId);
+    if (!contact) {
       return res.status(404).json({ error: "Contact not found" });
     }
 
     const lastInbound = await db.query(
-      `SELECT timestamp FROM messages
-       WHERE contact_id = $1 AND direction = 'inbound' AND timestamp IS NOT NULL
-       ORDER BY timestamp DESC NULLS LAST
+      `SELECT m.timestamp FROM messages m
+       WHERE m.contact_id = $1 AND m.direction = 'inbound' AND m.timestamp IS NOT NULL
+         ${scopeUserId ? `AND ${messageAccessSql("m", "$2::uuid")}` : ""}
+       ORDER BY m.timestamp DESC
        LIMIT 1`,
-      [id]
+      scopeUserId ? [id, scopeUserId] : [id]
     );
-
-    const contact = result.rows[0];
     contact.last_inbound_at = lastInbound.rows[0]?.timestamp || null;
     contact.window_open = lastInbound.rows[0]?.timestamp
       ? Date.now() - new Date(lastInbound.rows[0].timestamp).getTime() < 24 * 60 * 60 * 1000
@@ -181,22 +152,32 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ error: "Please enter a valid 10 to 15-digit phone number." });
     }
 
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const effectiveUserId = (isMaster && !req.headers["x-client-id"]) ? null : (req.targetUserId || req.user?.id || null);
+    const effectiveUserId = getScopeUserId(req);
     const safeName = (typeof name === "string" ? name.trim().slice(0, 255) : "") || "Unknown";
     const safeCity = typeof city === "string" ? city.trim().slice(0, 255) : "";
 
     const checkResult = await db.query("SELECT * FROM contacts WHERE phone_number = $1", [cleanedPhone]);
     if (checkResult.rows.length > 0) {
       const existing = checkResult.rows[0];
-      if (effectiveUserId && (!existing.user_id || isMaster)) {
-        await db.query(
-          "UPDATE contacts SET user_id = COALESCE($1, user_id), name = COALESCE(NULLIF($2, 'Unknown'), name) WHERE id = $3",
-          [effectiveUserId, safeName, existing.id]
-        );
-        existing.user_id = effectiveUserId || existing.user_id;
+      // Numbers are unique platform-wide. If another client already has this one,
+      // start a conversation without changing (or revealing) their saved details.
+      if (effectiveUserId && existing.user_id && existing.user_id !== effectiveUserId) {
+        const visible = await loadContact(db, existing.id, effectiveUserId);
+        if (!visible) await addToDefaultList(effectiveUserId, existing.id);
+        return res.status(200).json({
+          message: "Contact ready for messaging",
+          contact: { ...existing, name: visible ? existing.name : safeName, city: visible ? existing.city : safeCity },
+        });
       }
-      return res.status(200).json({ message: "Contact ready for messaging", contact: existing });
+      const updated = await db.query(
+        `UPDATE contacts SET
+           user_id = COALESCE(user_id, $1),
+           name = COALESCE(NULLIF($2, 'Unknown'), name),
+           city = COALESCE(NULLIF($3, ''), city)
+         WHERE id = $4 RETURNING *`,
+        [effectiveUserId, safeName, safeCity, existing.id]
+      );
+      return res.status(200).json({ message: "Contact ready for messaging", contact: updated.rows[0] });
     }
 
     const result = await db.query(
@@ -246,8 +227,12 @@ router.put("/:id", async (req, res) => {
     const safeName = (typeof name === "string" ? name.trim().slice(0, 255) : "") || "Unknown";
     const safeCity = typeof city === "string" ? city.trim().slice(0, 255) : "";
 
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const effectiveUserId = (isMaster && !req.headers["x-client-id"]) ? null : (req.targetUserId || req.user?.id);
+    const effectiveUserId = getScopeUserId(req);
+    const current = await loadContact(db, id, effectiveUserId);
+    if (!current) return res.status(404).json({ error: "Contact not found" });
+    if (effectiveUserId && current.user_id && current.user_id !== effectiveUserId) {
+      return res.status(403).json({ error: "This number is managed by another workspace, so its details cannot be edited here." });
+    }
 
     const result = effectiveUserId
       ? await db.query(
@@ -282,20 +267,50 @@ router.delete("/:id", async (req, res) => {
       return res.status(400).json({ error: "Invalid contact ID format." });
     }
 
-    const isMaster = req.user?.role === "master_admin" || (req.user?.username && req.user.username.toLowerCase() === "piyushassudani");
-    const effectiveUserId = (isMaster && !req.headers["x-client-id"]) ? null : (req.targetUserId || req.user?.id);
-
-    const existing = effectiveUserId
-      ? await db.query("SELECT id FROM contacts WHERE id = $1 AND user_id = $2", [id, effectiveUserId])
-      : await db.query("SELECT id FROM contacts WHERE id = $1", [id]);
-
-    if (existing.rows.length === 0) {
+    const scopeUserId = getScopeUserId(req);
+    const contact = await loadContact(db, id, scopeUserId);
+    if (!contact) {
       return res.status(404).json({ error: "Contact not found or access denied" });
     }
 
-    await db.query("DELETE FROM contact_list_members WHERE contact_id = $1", [id]);
-    await db.query("DELETE FROM messages WHERE contact_id = $1", [id]);
-    await db.query("DELETE FROM contacts WHERE id = $1", [id]);
+    const client = await db.getClient();
+    try {
+      await client.query("BEGIN");
+      // The same number can be used by several clients. Remove only this client's
+      // side of it, and drop the shared record once nobody else needs it.
+      const shared = scopeUserId
+        ? await client.query(
+            `SELECT 1 WHERE ($3::uuid IS NOT NULL AND $3::uuid <> $2::uuid)
+               OR EXISTS (SELECT 1 FROM contact_list_members m JOIN contact_lists l ON l.id = m.list_id
+                          WHERE m.contact_id = $1 AND l.user_id IS DISTINCT FROM $2::uuid)
+               OR EXISTS (SELECT 1 FROM messages m LEFT JOIN campaigns c ON c.id = m.campaign_id
+                          WHERE m.contact_id = $1 AND COALESCE(m.user_id, c.user_id, $2::uuid) <> $2::uuid)`,
+            [id, scopeUserId, contact.user_id]
+          )
+        : { rows: [] };
+
+      if (shared.rows.length > 0) {
+        await client.query(
+          `DELETE FROM contact_list_members WHERE contact_id = $1
+             AND list_id IN (SELECT id FROM contact_lists WHERE user_id = $2)`,
+          [id, scopeUserId]
+        );
+        await client.query(
+          `DELETE FROM messages m WHERE m.contact_id = $1 AND COALESCE(
+             m.user_id, (SELECT c.user_id FROM campaigns c WHERE c.id = m.campaign_id)) = $2`,
+          [id, scopeUserId]
+        );
+        await client.query("UPDATE contacts SET user_id = NULL WHERE id = $1 AND user_id = $2", [id, scopeUserId]);
+      } else {
+        await client.query("DELETE FROM contacts WHERE id = $1", [id]);
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
 
     res.json({ message: "Contact deleted successfully" });
   } catch (err) {

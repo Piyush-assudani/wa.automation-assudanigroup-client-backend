@@ -1,4 +1,4 @@
-# Technical Requirements Document (TRD) — Assudani WA Automations
+# Technical Requirements Document (TRD) — Assudani Connect
 
 ## 1. Architecture & Tech Stack
 - **Frontend:** Next.js (App Router), React, Tailwind CSS, `Plus_Jakarta_Sans` (self-hosted via `next/font/google`), Socket.IO Client.

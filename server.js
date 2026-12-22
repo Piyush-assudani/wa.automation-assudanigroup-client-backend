@@ -9,6 +9,7 @@ const rateLimit = require("express-rate-limit");
 
 dotenv.config();
 
+const brand = require("./config/brand");
 const app = express();
 app.set("trust proxy", 1); // Required behind Cloudflare / Nginx reverse proxies for accurate IP rate limiting
 const server = http.createServer(app);
@@ -27,12 +28,7 @@ const io = new Server(server, {
 
 app.set("io", io);
 
-io.on("connection", (socket) => {
-  console.log(`🔌 Client connected: ${socket.id}`);
-  socket.on("disconnect", () => {
-    console.log(`🔌 Client disconnected: ${socket.id}`);
-  });
-});
+require("./services/realtime").attachRealtimeAuth(io);
 
 // ============================================
 // Universal Permissive CORS & Security Headers
@@ -48,7 +44,7 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Origin, X-Requested-With, Content-Type, Accept, Authorization, Range, x-client-id"
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, Range, x-client-id, x-channel-id, Idempotency-Key"
   );
   res.setHeader("Access-Control-Allow-Credentials", "true");
 
@@ -125,14 +121,26 @@ app.use((req, res, next) => {
 // ============================================
 // Rate Limiters
 // ============================================
-// Global API rate limit: 2000 requests per 15 minutes per IP
+// Global API rate limit: 5000 requests per 15 minutes per IP
+const jwt = require("jsonwebtoken");
+const { JWT_SECRET } = require("./middleware/authMiddleware");
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 2000,
+  max: 5000,
   standardHeaders: true,
   legacyHeaders: false,
   handler: (req, res) => {
-    recordIpViolation(getClientIp(req));
+    let isValidAuthUser = false;
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+      try {
+        jwt.verify(authHeader.split(" ")[1], JWT_SECRET);
+        isValidAuthUser = true;
+      } catch (e) {}
+    }
+    if (!isValidAuthUser) {
+      recordIpViolation(getClientIp(req));
+    }
     res.status(429).json({ error: "Too many requests. Please slow down." });
   },
 });
@@ -152,7 +160,15 @@ const authLimiter = rateLimit({
 // ============================================
 // Body Parsers & JSON Error Handling
 // ============================================
-app.use(express.json({ limit: "20mb" }));
+app.use(
+  express.json({
+    limit: "20mb",
+    // Meta signs the exact bytes it sent, so keep them for the webhook check
+    verify: (req, res, buf) => {
+      if (req.originalUrl.startsWith("/webhook")) req.rawBody = buf;
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: "20mb" }));
 
 // Catch malformed JSON payloads gracefully
@@ -208,9 +224,9 @@ app.use("/uploads", express.static(uploadsPath));
 // API Root Status
 app.get("/", (req, res) => {
   res.json({
-    message: "Assudani WA Automations Backend API",
+    message: `${brand.name} API`,
     status: "running",
-    credits: "Designed and Developed by Assudani Group & piyushassudani.in",
+    credits: brand.credits,
     timestamp: new Date().toISOString(),
     endpoints: {
       health: "GET /api/health",
@@ -269,27 +285,33 @@ const { initBullMQ } = require("./services/campaignProcessor");
 const { startCampaignScheduler } = require("./services/campaignScheduler");
 const { runRbacAndIndexMigration } = require("./db/migrate_rbac_and_indexes");
 const db = require("./db");
-initBullMQ(io);
-startCampaignScheduler(io);
 
-// Ensure TEXT capacity & RBAC/Index schema on startup
-db.query(`
-  ALTER TABLE public.users ADD COLUMN IF NOT EXISTS show_billing BOOLEAN DEFAULT true;
-  ALTER TABLE messages ALTER COLUMN media_url TYPE TEXT;
-  ALTER TABLE campaigns ALTER COLUMN media_url TYPE TEXT;
-`)
-  .then(() => runRbacAndIndexMigration())
-  .catch((err) => {
-    console.warn("⚠️ Startup schema migration notice:", err.message);
-  });
+/** The code relies on these columns, so requests are accepted only once they exist. */
+const prepareDatabase = async () => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await db.query(`
+        ALTER TABLE messages ALTER COLUMN media_url TYPE TEXT;
+        ALTER TABLE campaigns ALTER COLUMN media_url TYPE TEXT;
+      `);
+      return await runRbacAndIndexMigration();
+    } catch (err) {
+      console.error(`Database preparation failed (attempt ${attempt} of 5):`, err.message);
+      if (attempt === 5) throw err;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+    }
+  }
+};
 
-// Server Listen
-server.listen(PORT, () => {
-  console.log(`🚀 Assudani WA Automations Backend running on http://localhost:${PORT}`);
-  console.log(`📦 Environment: ${process.env.NODE_ENV || "development"}`);
-  console.log(`🔌 WebSocket server ready`);
-  console.log(`📡 Webhook endpoint: http://localhost:${PORT}/webhook`);
-});
+prepareDatabase()
+  .then(() => {
+    initBullMQ(io);
+    startCampaignScheduler(io);
+    server.listen(PORT, () => {
+      console.log(`🚀 ${brand.name} API running on http://localhost:${PORT} (${process.env.NODE_ENV || "development"})`);
+    });
+  })
+  .catch(() => process.exit(1));
 
 const gracefulShutdown = (signal) => {
   console.log(`🛑 ${signal} received. Closing HTTP server & DB pool gracefully...`);

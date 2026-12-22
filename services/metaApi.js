@@ -262,8 +262,8 @@ const uploadMediaToMeta = async (filePath, mimeType, customConfig = null) => {
   }
 };
 
-const downloadMediaFromMeta = async (mediaId) => {
-  const { apiBase, token } = getMetaConfig();
+const downloadMediaFromMeta = async (mediaId, customConfig = null) => {
+  const { apiBase, token } = getMetaConfig(customConfig);
 
   if (!token) return null;
 
@@ -308,18 +308,26 @@ const getTemplates = async (customConfig = null) => {
   }
 
   try {
-    const response = await axios.get(`${apiBase}/${wabaId}/message_templates`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      params: {
-        limit: 100,
-        fields: "name,status,category,language,components,id,last_updated_time",
-      },
-      timeout: 15000,
-    });
-
-    return response.data.data || [];
+    // Meta returns at most 100 per page, so follow the cursor to get every template
+    const templates = [];
+    let after;
+    for (let page = 0; page < 20; page++) {
+      const response = await axios.get(`${apiBase}/${wabaId}/message_templates`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        params: {
+          limit: 100,
+          fields: "name,status,category,language,components,id,last_updated_time",
+          ...(after ? { after } : {}),
+        },
+        timeout: 15000,
+      });
+      templates.push(...(response.data.data || []));
+      after = response.data.paging?.next ? response.data.paging.cursors?.after : null;
+      if (!after) break;
+    }
+    return templates;
   } catch (err) {
     console.error("❌ Meta API getTemplates error:", err.response?.data || err.message);
     throw new Error(err.response?.data?.error?.message || err.message);

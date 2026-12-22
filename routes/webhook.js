@@ -2,7 +2,9 @@ const express = require("express");
 const router = express.Router();
 const db = require("../db");
 const { downloadMediaFromMeta } = require("../services/metaApi");
-const { uploadBufferToCloudinary } = require("../services/cloudinaryService");
+const { uploadBufferToServer } = require("../services/localStorageService");
+const { emitToTenant } = require("../services/realtime");
+const crypto = require("crypto");
 const { invalidateDashboardCache } = require("./dashboard");
 
 // Status hierarchy — higher number = more progressed
@@ -11,6 +13,71 @@ const STATUS_PRIORITY = {
   sent: 1,
   delivered: 2,
   read: 3,
+};
+
+// Messages being handled right now (Meta re-sends a webhook it thinks was missed)
+const inFlight = new Set();
+
+/** Checks Meta's signature when META_APP_SECRET is configured. */
+const hasValidSignature = (req) => {
+  const secret = process.env.META_APP_SECRET;
+  if (!secret) return true;
+  const expected = Buffer.from(
+    "sha256=" + crypto.createHmac("sha256", secret).update(req.rawBody || "").digest("hex")
+  );
+  const received = Buffer.from(String(req.headers["x-hub-signature-256"] || ""));
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
+};
+
+/**
+ * Credentials and possible owners of the number a customer wrote to.
+ * An empty owner list means it is the shared company number.
+ */
+const resolveReceiver = async (phoneId) => {
+  if (!phoneId) return { owners: [], config: null };
+  const result = await db.query(
+    `SELECT user_id, phone_number_id, access_token FROM public.user_whatsapp_channels WHERE phone_number_id = $1
+     UNION ALL
+     SELECT id, meta_phone_number_id, meta_access_token FROM public.users
+     WHERE meta_phone_number_id = $1 AND meta_access_token IS NOT NULL AND whatsapp_mode = 'personal'`,
+    [phoneId]
+  );
+  return {
+    owners: [...new Set(result.rows.map((r) => r.user_id))],
+    config: result.rows[0] ? { phoneId, token: result.rows[0].access_token.trim() } : null,
+  };
+};
+
+/** Decides which workspace an inbound message belongs to. */
+const resolveTenant = async (phone, contact, owners) => {
+  if (owners.length === 1) return owners[0];
+  const allowed = (id) => id && (owners.length === 0 || owners.includes(id));
+
+  // Shared number: whoever messaged this person last is who they are replying to
+  if (contact) {
+    const last = await db.query(
+      `SELECT COALESCE(m.user_id, cmp.user_id) AS user_id
+       FROM messages m LEFT JOIN campaigns cmp ON cmp.id = m.campaign_id
+       WHERE m.contact_id = $1 AND m.direction = 'outbound' AND m.status <> 'failed'
+         AND COALESCE(m.user_id, cmp.user_id) IS NOT NULL
+         AND ($2::uuid[] = '{}' OR COALESCE(m.user_id, cmp.user_id) = ANY($2::uuid[]))
+       ORDER BY m.timestamp DESC NULLS LAST LIMIT 1`,
+      [contact.id, owners]
+    );
+    if (last.rows[0]) return last.rows[0].user_id;
+    if (allowed(contact.user_id)) return contact.user_id;
+
+    const list = await db.query(
+      `SELECT cl.user_id FROM contact_list_members clm
+       JOIN contact_lists cl ON cl.id = clm.list_id
+       WHERE clm.contact_id = $1 AND cl.user_id IS NOT NULL
+         AND ($2::uuid[] = '{}' OR cl.user_id = ANY($2::uuid[]))
+       ORDER BY cl.created_at DESC LIMIT 1`,
+      [contact.id, owners]
+    );
+    if (list.rows[0]) return list.rows[0].user_id;
+  }
+  return owners[0] || null;
 };
 
 
@@ -32,6 +99,8 @@ router.get("/", (req, res) => {
 
 
 router.post("/", async (req, res) => {
+  if (!hasValidSignature(req)) return res.status(401).json({ error: "Invalid signature" });
+
   // Always respond 200 immediately to Meta
   res.status(200).json({ status: "received" });
 
@@ -45,7 +114,7 @@ router.post("/", async (req, res) => {
       console.error("Failed to insert webhook log:", logErr);
     }
 
-    if (!body.object || !body.entry) {
+    if (!body?.object || !Array.isArray(body.entry)) {
       return;
     }
 
@@ -61,11 +130,20 @@ router.post("/", async (req, res) => {
         if (value.messages && value.messages.length > 0) {
           const destPhoneId = value.metadata?.phone_number_id || null;
           const destPhone = value.metadata?.display_phone_number || null;
+          const receiver = await resolveReceiver(destPhoneId);
 
           for (const message of value.messages) {
+            let claimed = false;
             try {
               const from = message.from;
               const wamid = message.id;
+              if (wamid) {
+                if (inFlight.has(wamid)) continue;
+                inFlight.add(wamid);
+                claimed = true;
+                const seen = await db.query("SELECT 1 FROM messages WHERE meta_message_id = $1 LIMIT 1", [wamid]);
+                if (seen.rows.length > 0) continue;
+              }
               const suppliedTimestamp = Number(message.timestamp);
               const timestamp =
                 Number.isFinite(suppliedTimestamp) && suppliedTimestamp > 0
@@ -126,9 +204,9 @@ router.post("/", async (req, res) => {
               // Download & upload media if present
               if (mediaIdToDownload) {
                 try {
-                  const mediaData = await downloadMediaFromMeta(mediaIdToDownload);
+                  const mediaData = await downloadMediaFromMeta(mediaIdToDownload, receiver.config);
                   if (mediaData && mediaData.buffer) {
-                    mediaUrl = await uploadBufferToCloudinary(mediaData.buffer, "wp_automation/inbound", resourceType);
+                    mediaUrl = await uploadBufferToServer(mediaData.buffer, "inbound", mediaData.mimeType || resourceType);
                   }
                 } catch (mediaErr) {
                   console.error("❌ Failed to process inbound media:", mediaErr);
@@ -144,66 +222,26 @@ router.post("/", async (req, res) => {
                 }
               }
 
-              // Determine client ownership for inbound message (Strict Multi-Tenant Routing)
-              let assignedUserId = null;
               const existingContact = await db.query(
                 "SELECT id, name, user_id FROM contacts WHERE phone_number = $1",
                 [from]
               );
+              const tenantId = await resolveTenant(from, existingContact.rows[0], receiver.owners);
 
-              if (existingContact.rows.length > 0 && existingContact.rows[0].user_id) {
-                assignedUserId = existingContact.rows[0].user_id;
-              } else {
-                // If contact is not yet assigned, check if any client recently messaged this number via campaigns
-                const lastSender = await db.query(
-                  `SELECT cmp.user_id 
-                   FROM messages m 
-                   JOIN campaigns cmp ON m.campaign_id = cmp.id 
-                   JOIN contacts c ON m.contact_id = c.id 
-                   WHERE c.phone_number = $1 
-                   ORDER BY m.timestamp DESC NULLS LAST 
-                   LIMIT 1`,
-                  [from]
-                );
-
-                if (lastSender.rows.length > 0 && lastSender.rows[0].user_id) {
-                  assignedUserId = lastSender.rows[0].user_id;
-                } else {
-                  // Fallback: Check if this phone number is inside any client's contact list
-                  const listOwner = await db.query(
-                    `SELECT cl.user_id 
-                     FROM contact_list_members clm 
-                     JOIN contact_lists cl ON clm.list_id = cl.id 
-                     WHERE clm.phone = $1 OR clm.phone = $2 
-                     ORDER BY clm.created_at DESC 
-                     LIMIT 1`,
-                    [from, from.replace(/^91/, "")]
-                  );
-                  if (listOwner.rows.length > 0 && listOwner.rows[0].user_id) {
-                    assignedUserId = listOwner.rows[0].user_id;
-                  } else if (destPhoneId) {
-                    // Match to tenant channel who owns this receiver phone number
-                    const chanOwner = await db.query(
-                      "SELECT user_id FROM public.user_whatsapp_channels WHERE phone_number_id = $1 LIMIT 1",
-                      [destPhoneId]
-                    );
-                    if (chanOwner.rows.length > 0 && chanOwner.rows[0].user_id) {
-                      assignedUserId = chanOwner.rows[0].user_id;
-                    }
-                  }
-                }
-              }
-
-              // Upsert contact with determined client user_id (or NULL for unprompted direct strangers)
+              // Never overwrite a name the client saved with the customer's own profile name
               const contactResult = await db.query(
                 `INSERT INTO contacts (phone_number, name, user_id)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (phone_number)
-                 DO UPDATE SET 
-                   name = COALESCE($2, contacts.name),
+                 DO UPDATE SET
+                   name = CASE
+                     WHEN contacts.name IS NULL OR contacts.name IN ('', 'Unknown') OR contacts.name ~ '^Contact [0-9]{4}$'
+                     THEN COALESCE(EXCLUDED.name, contacts.name)
+                     ELSE contacts.name
+                   END,
                    user_id = COALESCE(contacts.user_id, EXCLUDED.user_id)
                  RETURNING id, phone_number, name, user_id`,
-                [from, contactName, assignedUserId]
+                [from, contactName, tenantId]
               );
               const contact = contactResult.rows[0];
 
@@ -228,10 +266,10 @@ router.post("/", async (req, res) => {
 
               // Save the message with receiver phone number details
               const msgResult = await db.query(
-                `INSERT INTO messages (contact_id, direction, message_body, media_url, meta_message_id, status, timestamp, sender_phone_number_id, sender_phone_number)
-                 VALUES ($1, 'inbound', $2, $3, $4, 'delivered', to_timestamp($5::numeric), $6, $7)
+                `INSERT INTO messages (contact_id, direction, message_body, media_url, meta_message_id, status, timestamp, sender_phone_number_id, sender_phone_number, user_id)
+                 VALUES ($1, 'inbound', $2, $3, $4, 'delivered', to_timestamp($5::numeric), $6, $7, $8)
                  RETURNING *`,
-                [contact.id, messageBody, mediaUrl, wamid, timestamp, destPhoneId, destPhone]
+                [contact.id, messageBody, mediaUrl, wamid, timestamp, destPhoneId, destPhone, tenantId]
               );
 
               const savedMessage = msgResult.rows[0];
@@ -240,12 +278,12 @@ router.post("/", async (req, res) => {
               const io = req.app.get("io");
               if (io) {
                 invalidateDashboardCache();
-                io.emit("new_message", {
+                emitToTenant(io, tenantId, "new_message", {
                   id: savedMessage.id,
                   contact_id: contact.id,
                   contact_phone: contact.phone_number,
                   contact_name: contact.name,
-                  contact_user_id: contact.user_id,
+                  contact_user_id: tenantId || contact.user_id,
                   direction: "inbound",
                   message_body: messageBody,
                   media_url: mediaUrl,
@@ -255,9 +293,11 @@ router.post("/", async (req, res) => {
                 });
               }
 
-              console.log(`📥 Inbound message from ${from}: "${messageBody.substring(0, 50)}"`);
+              console.log(`📥 Inbound ${message.type} message saved (${savedMessage.id})`);
             } catch (msgErr) {
               console.error("❌ Error processing individual inbound message:", msgErr);
+            } finally {
+              if (claimed) inFlight.delete(message.id);
             }
           }
         }
@@ -277,10 +317,21 @@ router.post("/", async (req, res) => {
 
               // Only upgrade status, never downgrade
               // e.g., don't go from "read" back to "delivered"
-              const existing = await db.query(
-                `SELECT status FROM messages WHERE meta_message_id = $1`,
-                [metaMessageId]
-              );
+              const findMessage = () =>
+                db.query(
+                  `SELECT m.status, COALESCE(m.user_id, cmp.user_id, c.user_id) AS owner_id
+                   FROM messages m
+                   LEFT JOIN campaigns cmp ON cmp.id = m.campaign_id
+                   LEFT JOIN contacts c ON c.id = m.contact_id
+                   WHERE m.meta_message_id = $1`,
+                  [metaMessageId]
+                );
+              let existing = await findMessage();
+              if (existing.rows.length === 0) {
+                // Meta can report a status before our own insert has finished
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+                existing = await findMessage();
+              }
 
               if (existing.rows.length === 0) {
                 console.log(`⚠️ No message found for wamid ${metaMessageId} (status: ${newStatus})`);
@@ -325,6 +376,10 @@ router.post("/", async (req, res) => {
                   if (txCheck.rows.length > 0) {
                     const { refundMessageFund } = require("./billing");
                     await refundMessageFund(txCheck.rows[0].user_id, txCheck.rows[0].id, errorMsg || "Meta delivery failed");
+                    emitToTenant(req.app.get("io"), txCheck.rows[0].user_id, "wallet_updated", {
+                      user_id: txCheck.rows[0].user_id,
+                      type: "refund",
+                    });
                     console.log(`💰 Auto-refunded wallet transaction for failed message ${metaMessageId}`);
                   }
                 } catch (rErr) {
@@ -338,7 +393,7 @@ router.post("/", async (req, res) => {
               const io = req.app.get("io");
               if (io) {
                 invalidateDashboardCache();
-                io.emit("message_status", {
+                emitToTenant(io, existing.rows[0].owner_id, "message_status", {
                   meta_message_id: metaMessageId,
                   status: newStatus,
                   recipient: recipientId,

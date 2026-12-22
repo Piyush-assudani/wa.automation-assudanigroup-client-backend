@@ -1,6 +1,6 @@
-# Assudani WA Automations Backend
+# Assudani Connect Backend
 
-This is the high-performance backend service for Assudani WA Automations.
+This is the high-performance backend service for Assudani Connect.
 Designed and Developed by Assudani Group & piyushassudani.in.
 
 ## Features
