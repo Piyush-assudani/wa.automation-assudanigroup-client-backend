@@ -269,12 +269,13 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
       ? ` ${skipped} skipped: ${skipAlreadySent ? "already messaged before, or opted out" : "opted out"}.`
       : "";
 
+    const ignoreHours = isTrue(req.body.send_now) || isTrue(req.body.ignore_hours);
     const responseBody = {
       message: scheduledFor
         ? `Campaign scheduled for ${scheduledFor.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" })} IST for ${people}.${skippedNote}`
         : leftover > 0
           ? `Campaign started for batch of ${recipients.length} (${leftover} remaining for later).${skippedNote}`
-          : `Campaign started for ${people}.${skippedNote}${isWeb && closedUntil() ? " WhatsApp Web campaigns go out between 9 AM and 8 PM, so it begins in the morning." : ""}`,
+          : `Campaign started for ${people}.${skippedNote}${isWeb && !ignoreHours && closedUntil() ? " WhatsApp Web campaigns go out between 9 AM and 8 PM, so it begins in the morning." : ""}`,
       campaign: {
         id: campaign.id,
         name: campaign.name,
@@ -297,7 +298,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         buildMessages(recipients, template?.paramCount || 0, campaign.message_text),
         campaign.id, templateName, languageCode, req.app.get("io"),
         mediaId, mediaType, mediaUrl, sender.config, sender.phoneId, sender.phone,
-        { maxConsecutiveFailures: maxFailures, partial: leftover > 0 }
+        { maxConsecutiveFailures: maxFailures, partial: leftover > 0, ignoreHours }
       ).catch((err) => console.error("❌ Background campaign processing error:", err.message));
     }
 
@@ -490,7 +491,7 @@ FAILURE_FILTERS["other-failed"] = `NOT (${Object.values(FAILURE_FILTERS).join(" 
  * Sends one more round of the same campaign to people who have not received it.
  * `onlyContacts` limits the round to some of them. Returns { status, body }.
  */
-const startRound = async (req, { onlyContacts = null, includeFailed = true, batchSize = null, maxFailures = null } = {}) => {
+const startRound = async (req, { onlyContacts = null, includeFailed = true, batchSize = null, maxFailures = null, ignoreHours = false } = {}) => {
   const { campaign } = req;
   // Reserved before the first await, so two clicks cannot both start sending
   if (!reserveCampaign(campaign.id)) {
@@ -554,7 +555,7 @@ const startRound = async (req, { onlyContacts = null, includeFailed = true, batc
       template.language || campaign.language_code || "en_US", req.app.get("io"),
       campaign.media_id, campaign.media_type || template.headerFormat, campaign.media_url,
       sender.config, sender.phoneId, sender.phone,
-      { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3, partial: batch.length < remaining.length || !!onlyContacts }
+      { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3, partial: batch.length < remaining.length || !!onlyContacts, ignoreHours }
     ).catch((err) => console.error("❌ Background campaign round error:", err.message));
 
     const again = batch.filter((c) => c.was_failed).length;
@@ -627,6 +628,7 @@ router.post("/:id/resume", async (req, res) => {
       includeFailed: req.body?.include_failed !== false,
       batchSize: positiveInt(req.body?.batch_size),
       maxFailures: positiveInt(req.body?.max_consecutive_failures),
+      ignoreHours: isTrue(req.body?.send_now) || isTrue(req.body?.ignore_hours),
     });
     res.status(result.status).json(result.body);
   } catch (err) {

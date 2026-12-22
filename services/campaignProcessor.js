@@ -291,7 +291,7 @@ const processInMemory = async (
 
       const message = messages[i];
       if (isWeb) {
-        const closed = webPace.closedUntil();
+        const closed = options.ignoreHours ? null : webPace.closedUntil();
         if (closed) return await continueAt(closed, "WhatsApp Web campaigns go out between 9 AM and 8 PM.");
         await webPace.waitForTurn(customMetaConfig.channelId, () => run.stop);
         if (run.stop) return await pause("manual", `Campaign "${campaign.name}" paused.`);
