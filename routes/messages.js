@@ -95,6 +95,22 @@ const assertWindowOpen = (lastInbound) => {
 const getThreadOwner = (req) =>
   getScopeUserId(req) || req.contact.user_id || getOwnerUserId(req);
 
+/** Lets the sending browser match the live event to the bubble it already shows. */
+const clientRef = (req) => (typeof req.body?.client_ref === "string" ? req.body.client_ref.slice(0, 64) : undefined);
+
+/** WhatsApp id of the message being quoted; it must be part of this same chat. */
+const resolveQuote = async (req) => {
+  const id = req.body?.reply_to;
+  if (!isValidUuid(id)) return null;
+  const scopeUserId = getScopeUserId(req);
+  const result = await db.query(
+    `SELECT m.meta_message_id FROM messages m WHERE m.id = $1 AND m.contact_id = $2
+       ${scopeUserId ? `AND ${messageAccessSql("m", "$3::uuid")}` : ""}`,
+    scopeUserId ? [id, req.contact.id, scopeUserId] : [id, req.contact.id]
+  );
+  return result.rows[0]?.meta_message_id || null;
+};
+
 /** Replies go out from the same number the customer wrote to. */
 const resolveReplyConfig = async (req, ownerId, lastInbound) => {
   const explicit = req.body?.channel_id || req.body?.sender_channel_id || req.headers["x-channel-id"];
@@ -116,7 +132,7 @@ const resolveReplyConfig = async (req, ownerId, lastInbound) => {
  * Shared path for text, media and template messages: charge, send, refund if it
  * fails, save, and notify the workspace.
  */
-const deliver = async (req, res, { category, description, body, mediaUrl, config, ownerId, send }) => {
+const deliver = async (req, res, { category, description, body, mediaUrl, config, ownerId, send, replyTo = null, templateParams = null }) => {
   const { contact } = req;
   const io = req.app.get("io");
   // A master admin with no client selected is not billed; everyone else pays from their workspace wallet
@@ -161,13 +177,15 @@ const deliver = async (req, res, { category, description, body, mediaUrl, config
 
   const inserted = await db.query(
     `INSERT INTO messages (contact_id, user_id, direction, message_body, media_url, meta_message_id, status,
-       timestamp, sender_phone_number_id, sender_phone_number)
-     VALUES ($1, $2, 'outbound', $3, $4, $5, 'sent', NOW(), $6, $7)
+       timestamp, sender_phone_number_id, sender_phone_number, reply_to_meta_id, template_params)
+     VALUES ($1, $2, 'outbound', $3, $4, $5, 'sent', NOW(), $6, $7, $8, $9)
      RETURNING *`,
     [
       contact.id, ownerId, body, mediaUrl, result.messageId,
       usedConfig?.phoneId || process.env.WHATSAPP_PHONE_NUMBER_ID || null,
       usedConfig?.displayPhone || null,
+      replyTo,
+      templateParams && JSON.stringify(templateParams),
     ]
   );
   const saved = inserted.rows[0];
@@ -184,8 +202,11 @@ const deliver = async (req, res, { category, description, body, mediaUrl, config
     message_body: body,
     media_url: mediaUrl,
     meta_message_id: result.messageId,
+    reply_to_meta_id: replyTo,
+    template_params: templateParams,
     status: "sent",
     timestamp: saved.timestamp,
+    client_ref: clientRef(req),
   });
   return res.status(201).json(saved);
 };
@@ -226,7 +247,7 @@ router.get("/:contactId", async (req, res) => {
     const params = [req.contact.id, limit, offset];
     if (scopeUserId) params.push(scopeUserId);
     const result = await db.query(
-      `SELECT m.*, COALESCE(m.media_url, c.media_url) AS media_url
+      `SELECT m.*, COALESCE(m.media_url, c.media_url) AS media_url, c.name AS campaign_name
        FROM messages m
        LEFT JOIN campaigns c ON m.campaign_id = c.id
        WHERE m.contact_id = $1 ${scopeUserId ? `AND ${messageAccessSql("m", "$4::uuid")}` : ""}
@@ -264,6 +285,10 @@ router.put("/:contactId/read", async (req, res) => {
        RETURNING m.id`,
       scopeUserId ? [req.contact.id, scopeUserId] : [req.contact.id]
     );
+    if (result.rowCount > 0) {
+      const ownerId = scopeUserId || req.contact.user_id;
+      emitToTenant(req.app.get("io"), ownerId, "chat_read", { contact_id: req.contact.id, contact_user_id: ownerId, unread_count: 0 });
+    }
     res.json({ success: true, updated_count: result.rowCount });
   } catch (err) {
     sendError(res, err, "Failed to mark messages as read.");
@@ -287,17 +312,19 @@ router.post("/:contactId", async (req, res) => {
 
     const ownerId = getThreadOwner(req);
     const isImage = isImageUrl(message);
+    const replyTo = await resolveQuote(req);
     await deliver(req, res, {
       ownerId,
       category: "service",
       description: `Chat Message to ${contact.name || contact.phone_number}`,
       body: isImage ? "[Image]" : message,
       mediaUrl: isImage ? message : null,
+      replyTo,
       config: await resolveReplyConfig(req, ownerId, lastInbound),
       send: (config) =>
         isImage
-          ? sendMediaMessage(contact.phone_number, message, "image", config)
-          : sendTextMessage(contact.phone_number, message, config),
+          ? sendMediaMessage(contact.phone_number, message, "image", config, { replyTo })
+          : sendTextMessage(contact.phone_number, message, config, { replyTo }),
     });
   } catch (err) {
     sendError(res, err, "Failed to send message.");
@@ -339,6 +366,7 @@ router.post("/:contactId/template", async (req, res) => {
         ? await getTenantMetaConfig(ownerId, saved.rows[0].channel_id)
         : await resolveReplyConfig(req, ownerId, await getLastInbound(contact.id, getScopeUserId(req)));
 
+    const bodyParams = (components.find((c) => c?.type?.toLowerCase() === "body")?.parameters || []).map((p) => String(p?.text ?? ""));
     const header = components.find((c) => c?.type?.toLowerCase() === "header");
     const media = header?.parameters?.find((p) => ["image", "video", "document"].includes(p?.type?.toLowerCase()));
 
@@ -347,6 +375,7 @@ router.post("/:contactId/template", async (req, res) => {
       category,
       description: `Template "${templateName}" to ${contact.name || contact.phone_number}`,
       body: `[Template: ${templateName}]`,
+      templateParams: bodyParams.length ? bodyParams : null,
       mediaUrl: media?.[media.type.toLowerCase()]?.link || null,
       config,
       send: async (primary) => {
@@ -395,20 +424,23 @@ router.post("/:contactId/media", upload.single("file"), async (req, res) => {
     const ownerId = getThreadOwner(req);
     const config = await resolveReplyConfig(req, ownerId, lastInbound);
     const { type, body } = describeFile(req.file.mimetype);
+    const caption = type !== "audio" && typeof req.body?.caption === "string" ? req.body.caption.trim().slice(0, 1024) : "";
+    const replyTo = await resolveQuote(req);
     const mediaUrl = await uploadFileToServer(req.file.path, "direct", type);
 
     await deliver(req, res, {
       ownerId,
       category: "service",
       description: `Media (${type}) to ${contact.name || contact.phone_number}`,
-      body,
+      body: caption || body,
       mediaUrl,
+      replyTo,
       config,
       send: async (cfg) => {
         const metaMediaId = await uploadMediaToMeta(req.file.path, req.file.mimetype, cfg);
         return metaMediaId
-          ? sendMediaById(contact.phone_number, metaMediaId, type, cfg)
-          : sendMediaMessage(contact.phone_number, mediaUrl, type, cfg);
+          ? sendMediaById(contact.phone_number, metaMediaId, type, cfg, { replyTo, caption })
+          : sendMediaMessage(contact.phone_number, mediaUrl, type, cfg, { replyTo, caption });
       },
     });
   } catch (err) {
@@ -431,13 +463,13 @@ router.delete("/:messageId", async (req, res) => {
       `DELETE FROM messages m USING contacts c
        WHERE m.id = $1 AND c.id = m.contact_id
          ${scopeUserId ? `AND ${contactAccessSql("c", "$2::uuid")} AND ${messageAccessSql("m", "$2::uuid")}` : ""}
-       RETURNING m.id, COALESCE(m.user_id, c.user_id) AS owner_id`,
+       RETURNING m.id, m.contact_id, COALESCE(m.user_id, c.user_id) AS owner_id`,
       scopeUserId ? [messageId, scopeUserId] : [messageId]
     );
     if (result.rowCount === 0) return res.status(404).json({ error: "Message not found" });
 
     invalidateDashboardCache();
-    emitToTenant(req.app.get("io"), result.rows[0].owner_id, "message_deleted", { id: messageId });
+    emitToTenant(req.app.get("io"), result.rows[0].owner_id, "message_deleted", { id: messageId, contact_id: result.rows[0].contact_id });
     res.json({ success: true, id: messageId });
   } catch (err) {
     sendError(res, err, "Failed to delete message.");

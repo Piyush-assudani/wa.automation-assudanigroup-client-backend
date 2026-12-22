@@ -307,9 +307,84 @@ const login = async (username, password) => (await call(null, "POST", "/api/auth
   r = await call(T.b, "DELETE", `/api/users/channels/${chId}`);
   check("removing the only number goes back to company", r.status === 200 && (await one("SELECT whatsapp_mode FROM users WHERE id=$1", [U.b])).whatsapp_mode === "company", r);
 
+  // ---- chat list, campaign replies and chat tools
+  {
+    const mk = async (name, user) => (await one("INSERT INTO campaigns (name,template_name,user_id,status) VALUES ($1,'promo',$2,'completed') RETURNING id", [name, user])).id;
+    const out = (camp, contact, user, at, st = "delivered") => db.query("INSERT INTO messages (campaign_id,contact_id,user_id,direction,message_body,status,timestamp) VALUES ($1,$2,$3,'outbound','[Template: promo]',$4,now()+$5*interval '1 minute')", [camp, contact, user, st, at]);
+    const inn = (contact, user, at, text) => one("INSERT INTO messages (contact_id,user_id,direction,message_body,status,timestamp,meta_message_id) VALUES ($1,$2,'inbound',$3::text,'delivered',now()+$4*interval '1 minute',$3::text) RETURNING id", [contact, user, text, at]);
+    const X = []; for (let i = 0; i < 4; i++) X.push(await addContact(`91970000000${i}`, `Reply ${i}`, U.a));
+    const c1 = await mk("First", U.a), c2 = await mk("Second", U.a), cb = await mk("B camp", U.b);
+    for (const x of X) await out(c1, x, U.a, -60, x === X[3] ? "failed" : "delivered");
+    await inn(X[0], U.a, -50, "early yes"); await inn(X[0], U.a, -49, "early yes again");
+    await out(c2, X[0], U.a, -40); await out(c2, X[1], U.a, -40);
+    await inn(X[1], U.a, -30, "for second"); await inn(X[3], U.a, -30, "after failed send");
+    await out(cb, X[2], U.b, -40); await inn(X[2], U.b, -30, "secret for B");
+
+    const list = async (t, qs, h) => call(T[t], "GET", `/api/chats?${qs}`, null, h);
+    const ids = (res) => (res.data.chats || []).map((c) => c.id).sort().join();
+    r = await call(T.a, "GET", "/api/campaigns");
+    const camp = (id) => r.data.find((c) => c.id === id);
+    check("reply counts people once, for the latest campaign", Number(camp(c1).reply_count) === 1 && Number(camp(c2).reply_count) === 1, [camp(c1), camp(c2)]);
+    check("unread replies are counted", Number(camp(c1).unread_reply_count) === 1, camp(c1));
+    r = await call(T.a, "GET", `/api/campaigns/${c1}`); check("campaign report has the same reply count", r.data.reply_count === 1, r);
+    r = await call(T.a, "GET", `/api/campaigns/${c1}/recipients`);
+    check("report shows who replied", r.data.filter((x) => x.replied_at).map((x) => x.contact_id).join() === X[0] && r.data.find((x) => x.replied_at).reply_body === "early yes", r.data);
+    r = await list("a", `campaign_id=${c1}&filter=replied`); check("campaign filter: only people who replied", ids(r) === X[0], r);
+    r = await list("a", `campaign_id=${c1}`); check("campaign filter: everyone it reached", ids(r) === [X[0], X[1], X[2]].sort().join(), r);
+    r = await list("a", `campaign_id=${cb}`); check("A cannot filter by B's campaign", r.status === 404, r);
+    r = await list("a", "campaign_id=nope"); check("bad campaign id is refused", r.status === 400, r);
+    r = await list("master", `campaign_id=${cb}&filter=replied`); check("master can open any client's replies", ids(r) === X[2], r);
+    r = await list("master", `campaign_id=${c1}&filter=replied`, { "x-client-id": U.a }); check("master inside a client works too", ids(r) === X[0], r);
+    r = await list("staff", `campaign_id=${c1}&filter=replied`); check("staff sees the workspace's replies", ids(r) === X[0], r);
+    r = await call(T.a, "GET", "/api/chats/campaigns"); check("campaign picker lists only own campaigns", r.data.some((c) => c.id === c1 && c.reply_count === 1 && c.people === 3) && !r.data.some((c) => c.id === cb), r);
+    r = await call(T.master, "GET", "/api/chats/campaigns"); check("master picker lists every client", r.data.some((c) => c.id === cb && c.client_username === "client-b"), r);
+
+    r = await list("a", "q=Reply&limit=2"); const r2 = await list("a", "q=Reply&limit=2&offset=2");
+    check("chat list pages without repeats", r.data.has_more && !r2.data.has_more && new Set([...r.data.chats, ...r2.data.chats].map((c) => c.id)).size === 4, [r, r2]);
+    r = await list("a", "q=secret"); check("search does not leak another client's message", r.data.chats.length === 0, r);
+    r = await list("b", "q=secret"); check("search looks inside messages", ids(r) === X[2], r);
+    r = await list("a", "q=" + encodeURIComponent("%")); check("search treats % as text", r.data.chats.length === 0, r);
+    r = await list("a", "filter=unread&q=Reply"); check("unread filter", ids(r) === [X[0], X[1], X[3]].sort().join(), r);
+    r = await list("a", `contact_id=${X[0]}`); check("list row: preview and unread", r.data.chats[0].unread_count === 2 && r.data.chats[0].last_message === "[Template: promo]", r);
+
+    got.a.length = got.b.length = 0;
+    r = await call(T.a, "PUT", `/api/messages/${X[0]}/read`);
+    check("reading a chat updates other screens, only in its workspace", await until(() => got.a.some(([e, p]) => e === "chat_read" && p.contact_id === X[0] && p.unread_count === 0), 3000) && !got.b.length, got);
+    r = await call(T.a, "PUT", `/api/chats/${X[0]}/unread`); check("mark unread", r.data.unread_count === 1, r);
+    r = await list("a", `contact_id=${X[0]}`); check("marked unread stays unread", r.data.chats[0].unread_count === 1, r);
+    r = await call(T.a, "PUT", `/api/chats/${X[2]}/pin`, { pinned: true }); await call(T.a, "PUT", `/api/chats/${X[2]}/pin`, { pinned: true });
+    r = await list("a", "q=Reply"); check("pinned chat comes first", r.status === 200 && r.data.chats[0].id === X[2] && r.data.chats[0].pinned, r);
+    r = await list("staff", "q=Reply"); check("pins are personal", !r.data.chats.some((c) => c.pinned), r);
+    await call(T.a, "PUT", `/api/chats/${X[2]}/pin`, { pinned: false });
+    r = await list("a", "q=Reply"); check("unpin", !r.data.chats.some((c) => c.pinned), r);
+    r = await call(T.b, "PUT", `/api/chats/${X[0]}/pin`, { pinned: true }); check("B cannot touch A's chat", r.status === 404, r);
+    r = await call(T.a, "GET", `/api/chats/${X[0]}/info`); check("contact info lists campaigns and replies", r.data.campaigns?.length === 2 && r.data.campaigns.find((c) => c.id === c1).replied && !r.data.campaigns.find((c) => c.id === c2).replied, r);
+
+    r = await call(T.a, "POST", "/api/chats/quick-replies", { title: "Address", body: "MG Road, Indore" }); check("save a quick reply", r.status === 201, r);
+    const qr = r.data.id;
+    r = await call(T.staff, "GET", "/api/chats/quick-replies"); check("team shares quick replies", r.data.length === 1, r);
+    r = await call(T.b, "GET", "/api/chats/quick-replies"); check("quick replies stay in the workspace", r.data.length === 0, r);
+    r = await call(T.b, "DELETE", `/api/chats/quick-replies/${qr}`); check("B cannot delete A's quick reply", r.status === 404, r);
+    r = await call(T.viewer, "POST", "/api/chats/quick-replies", { title: "x", body: "y" }); check("viewer cannot save quick replies", r.status === 403, r);
+    r = await call(T.a, "DELETE", `/api/chats/quick-replies/${qr}`); check("delete a quick reply", r.status === 200, r);
+
+    const target = await one("SELECT id, meta_message_id FROM messages WHERE meta_message_id='for second'");
+    got.a.length = 0;
+    r = await call(T.a, "POST", `/api/messages/${X[1]}`, { message: "quoted", reply_to: target.id, client_ref: "ref-1" });
+    check("reply quotes the message on WhatsApp", r.status === 201 && meta.sent.at(-1).body.context?.message_id === "for second" && r.data.reply_to_meta_id === "for second", { r, sent: meta.sent.at(-1) });
+    check("live event carries the sender's reference", await until(() => got.a.some(([e, p]) => e === "new_message" && p.client_ref === "ref-1"), 3000), got.a);
+    const foreign = await one("SELECT id FROM messages WHERE meta_message_id='secret for B'");
+    r = await call(T.a, "POST", `/api/messages/${X[1]}`, { message: "x", reply_to: foreign.id }); check("cannot quote another chat", r.status === 201 && !meta.sent.at(-1).body.context, meta.sent.at(-1));
+    r = await call(T.a, "POST", `/api/messages/${X[1]}/template`, { template_name: "promo", components: [{ type: "body", parameters: [{ type: "text", text: "Asha" }] }] });
+    check("template keeps the words that were filled in", r.status === 201 && r.data.template_params?.[0] === "Asha", r);
+    const fd = new FormData(); fd.append("file", new Blob(["hi"], { type: "image/png" }), "a.png"); fd.append("caption", "Blue one"); fd.append("reply_to", target.id);
+    r = await call(T.a, "POST", `/api/messages/${X[1]}/media`, fd);
+    check("photo with a caption and quote", r.status === 201 && r.data.message_body === "Blue one" && meta.sent.at(-1).body.image.caption === "Blue one" && !!meta.sent.at(-1).body.context, { r, s: meta.sent.at(-1) });
+  }
+
   // ---- every read page opens for each kind of login
   for (const t of ["master", "a", "staff"]) {
-    for (const u of ["/api/dashboard", "/api/dashboard?startDate=2026-01-01&endDate=2026-12-31", "/api/campaigns", "/api/contact_lists", "/api/media", "/api/templates", "/api/billing/summary", "/api/billing/transactions", "/api/billing/meta-pricing", "/api/users/me", "/api/users/team", "/api/users/channels", "/api/users/channel-config", "/api/messages/inbound", "/api/account-health", "/api/health", ...(t === "master" ? ["/api/users", "/api/users/clients-dropdown", "/api/billing/admin/clients", "/api/backup/export", "/api/backup/errors"] : [])]) {
+    for (const u of ["/api/dashboard", "/api/dashboard?startDate=2026-01-01&endDate=2026-12-31", "/api/campaigns", "/api/chats", "/api/chats/campaigns", "/api/chats/quick-replies", "/api/contact_lists", "/api/media", "/api/templates", "/api/billing/summary", "/api/billing/transactions", "/api/billing/meta-pricing", "/api/users/me", "/api/users/team", "/api/users/channels", "/api/users/channel-config", "/api/messages/inbound", "/api/account-health", "/api/health", ...(t === "master" ? ["/api/users", "/api/users/clients-dropdown", "/api/billing/admin/clients", "/api/backup/export", "/api/backup/errors"] : [])]) {
       r = await call(T[t], "GET", u);
       check(`${t} GET ${u}`, r.status === 200, r);
     }

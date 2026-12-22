@@ -35,6 +35,7 @@ const { uploadMediaToMeta } = require("../services/metaApi");
 const { authenticate } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, getScopeUserId, getOwnerUserId, loadOwned } = require("../services/tenancy");
 const { emitToTenant } = require("../services/realtime");
+const { isReplySql, replyCountsSql } = require("../services/campaignReplies");
 
 router.use(authenticate);
 
@@ -300,6 +301,8 @@ router.get("/", async (req, res) => {
       `SELECT
         c.*,
         u.username as client_username,
+        COALESCE(rp.reply_count, 0) as reply_count,
+        COALESCE(rp.unread_reply_count, 0) as unread_reply_count,
         COALESCE(ms.total_messages, 0) as total_messages,
         COALESCE(ms.total_delivered, 0) as total_delivered,
         COALESCE(ms.total_read, 0) as total_read,
@@ -326,6 +329,7 @@ router.get("/", async (req, res) => {
           SELECT clm.contact_id FROM public.contact_list_members clm WHERE clm.list_id = ANY(${listIdsSql("c")})
         )
       ) aud ON true
+      LEFT JOIN LATERAL (${replyCountsSql("c")}) rp ON true
       ${scopeUserId ? "WHERE c.user_id = $1" : ""}
       ORDER BY c.created_at DESC`,
       scopeUserId ? [scopeUserId] : []
@@ -348,7 +352,7 @@ router.get("/", async (req, res) => {
 router.get("/:id", async (req, res) => {
   try {
     const { campaign } = req;
-    const [stats, senders, audience] = await Promise.all([
+    const [stats, senders, audience, replies] = await Promise.all([
       db.query("SELECT status, COUNT(*) as count FROM messages WHERE campaign_id = $1 GROUP BY status", [campaign.id]),
       db.query(
         `SELECT
@@ -384,6 +388,7 @@ router.get("/:id", async (req, res) => {
          WHERE c.id = $1`,
         [campaign.id]
       ),
+      db.query(`SELECT rp.* FROM campaigns c CROSS JOIN LATERAL (${replyCountsSql("c")}) rp WHERE c.id = $1`, [campaign.id]),
     ]);
 
     const counts = audience.rows[0] || { total: 0, already_sent: 0, remaining: 0, never_attempted: 0 };
@@ -392,6 +397,7 @@ router.get("/:id", async (req, res) => {
       media_url: publicUrl(campaign.media_url),
       is_running: isCampaignActive(campaign.id) || campaign.status === "in_progress",
       stats: stats.rows,
+      ...replies.rows[0],
       sender_breakdown: senders.rows,
       total_in_list: counts.total,
       already_sent_count: counts.already_sent,
@@ -410,11 +416,18 @@ router.get("/:id", async (req, res) => {
 router.get("/:id/recipients", async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT m.id, c.phone_number, c.name, m.status, m.timestamp, m.error_message,
+      `SELECT m.id, m.contact_id, m.meta_message_id, rep.message_body AS reply_body, rep.timestamp AS replied_at,
+              c.phone_number, c.name, m.status, m.timestamp, m.error_message,
               COALESCE(m.sender_phone_number, 'Default') as sender_phone_number,
               m.sender_phone_number_id
        FROM messages m
        JOIN contacts c ON m.contact_id = c.id
+       JOIN campaigns cp ON cp.id = m.campaign_id
+       LEFT JOIN LATERAL (
+         SELECT r.message_body, r.timestamp FROM messages r
+         WHERE m.status <> 'failed' AND ${isReplySql("r", "m", "cp")}
+         ORDER BY r.timestamp LIMIT 1
+       ) rep ON true
        WHERE m.campaign_id = $1
        ORDER BY m.timestamp DESC`,
       [req.campaign.id]
@@ -733,6 +746,12 @@ router.get("/:id/export", async (req, res) => {
               COALESCE(m.sender_phone_number_id, $3::text, '') as sender_phone_number_id
        FROM messages m
        JOIN contacts c ON m.contact_id = c.id
+       JOIN campaigns cp ON cp.id = m.campaign_id
+       LEFT JOIN LATERAL (
+         SELECT r.message_body, r.timestamp FROM messages r
+         WHERE m.status <> 'failed' AND ${isReplySql("r", "m", "cp")}
+         ORDER BY r.timestamp LIMIT 1
+       ) rep ON true
        WHERE m.campaign_id = $1
        ORDER BY m.timestamp DESC`,
       [campaign.id, campaign.sender_phone_number, campaign.sender_phone_number_id]

@@ -96,7 +96,10 @@ const sendTemplateMessage = async (to, templateName, languageCode = "en_US", com
   }
 };
 
-const sendTextMessage = async (to, text, customConfig = null) => {
+/** Quotes an earlier message, the way a reply looks on the phone. */
+const quote = (replyTo) => (replyTo ? { context: { message_id: replyTo } } : {});
+
+const sendTextMessage = async (to, text, customConfig = null, { replyTo } = {}) => {
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -113,6 +116,7 @@ const sendTextMessage = async (to, text, customConfig = null) => {
       to: sanitizedTo,
       type: "text",
       text: { body: text },
+      ...quote(replyTo),
     };
 
     if (!metaBreaker.canExecute()) {
@@ -151,7 +155,7 @@ const sendTextMessage = async (to, text, customConfig = null) => {
   }
 };
 
-const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = null) => {
+const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = null, { replyTo, caption } = {}) => {
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -167,7 +171,8 @@ const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = nul
       messaging_product: "whatsapp",
       to: sanitizedTo,
       type,
-      [type]: { link: mediaUrl },
+      [type]: { link: mediaUrl, ...(caption && type !== "audio" ? { caption } : {}) },
+      ...quote(replyTo),
     };
 
     const response = await axios.post(`${apiBase}/${phoneId}/messages`, payload, {
@@ -192,7 +197,7 @@ const sendMediaMessage = async (to, mediaUrl, type = "image", customConfig = nul
   }
 };
 
-const sendMediaById = async (to, mediaId, type = "image", customConfig = null) => {
+const sendMediaById = async (to, mediaId, type = "image", customConfig = null, { replyTo, caption } = {}) => {
   const { apiBase, phoneId, token } = getMetaConfig(customConfig);
 
   if (!token || !phoneId) {
@@ -208,7 +213,8 @@ const sendMediaById = async (to, mediaId, type = "image", customConfig = null) =
       messaging_product: "whatsapp",
       to: sanitizedTo,
       type,
-      [type]: { id: mediaId },
+      [type]: { id: mediaId, ...(caption && type !== "audio" ? { caption } : {}) },
+      ...quote(replyTo),
     };
 
     const response = await axios.post(`${apiBase}/${phoneId}/messages`, payload, {

@@ -197,6 +197,31 @@ async function runRbacAndIndexMigration() {
 
     CREATE INDEX IF NOT EXISTS idx_messages_user_contact ON public.messages(user_id, contact_id);
     CREATE INDEX IF NOT EXISTS idx_wallet_tx_message ON public.wallet_transactions(message_id);
+
+    -- ============================================
+    -- 6. Chat: quoted replies, pinned chats, saved replies
+    -- ============================================
+    ALTER TABLE public.messages
+      ADD COLUMN IF NOT EXISTS reply_to_meta_id VARCHAR(255),
+      ADD COLUMN IF NOT EXISTS template_params JSONB;
+
+    CREATE TABLE IF NOT EXISTS public.chat_pins (
+      user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+      contact_id UUID NOT NULL REFERENCES public.contacts(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (user_id, contact_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS public.quick_replies (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+      title VARCHAR(60) NOT NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_quick_replies_user ON public.quick_replies(user_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_meta_id ON public.messages(meta_message_id);
   `;
 
   await db.query(sql);

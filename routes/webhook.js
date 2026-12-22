@@ -164,11 +164,11 @@ router.post("/", async (req, res) => {
               if (message.type === "text" && message.text) {
                 messageBody = message.text.body;
               } else if (message.type === "image") {
-                messageBody = "[Image]";
+                messageBody = message.image.caption || "[Image]";
                 mediaIdToDownload = message.image.id;
                 resourceType = "image";
               } else if (message.type === "video") {
-                messageBody = "[Video]";
+                messageBody = message.video.caption || "[Video]";
                 mediaIdToDownload = message.video.id;
                 resourceType = "video";
               } else if (message.type === "audio") {
@@ -176,7 +176,7 @@ router.post("/", async (req, res) => {
                 mediaIdToDownload = message.audio.id;
                 resourceType = "video";
               } else if (message.type === "document") {
-                messageBody = "[Document]";
+                messageBody = message.document.caption || "[Document]";
                 mediaIdToDownload = message.document.id;
                 resourceType = "raw";
               } else if (message.type === "location") {
@@ -266,10 +266,10 @@ router.post("/", async (req, res) => {
 
               // Save the message with receiver phone number details
               const msgResult = await db.query(
-                `INSERT INTO messages (contact_id, direction, message_body, media_url, meta_message_id, status, timestamp, sender_phone_number_id, sender_phone_number, user_id)
-                 VALUES ($1, 'inbound', $2, $3, $4, 'delivered', to_timestamp($5::numeric), $6, $7, $8)
+                `INSERT INTO messages (contact_id, direction, message_body, media_url, meta_message_id, status, timestamp, sender_phone_number_id, sender_phone_number, user_id, reply_to_meta_id)
+                 VALUES ($1, 'inbound', $2, $3, $4, 'delivered', to_timestamp($5::numeric), $6, $7, $8, $9)
                  RETURNING *`,
-                [contact.id, messageBody, mediaUrl, wamid, timestamp, destPhoneId, destPhone, tenantId]
+                [contact.id, messageBody, mediaUrl, wamid, timestamp, destPhoneId, destPhone, tenantId, message.context?.id || message.reaction?.message_id || null]
               );
 
               const savedMessage = msgResult.rows[0];
@@ -288,6 +288,7 @@ router.post("/", async (req, res) => {
                   message_body: messageBody,
                   media_url: mediaUrl,
                   meta_message_id: wamid,
+                  reply_to_meta_id: savedMessage.reply_to_meta_id,
                   status: "delivered",
                   timestamp: savedMessage.timestamp,
                 });
@@ -319,7 +320,7 @@ router.post("/", async (req, res) => {
               // e.g., don't go from "read" back to "delivered"
               const findMessage = () =>
                 db.query(
-                  `SELECT m.status, COALESCE(m.user_id, cmp.user_id, c.user_id) AS owner_id
+                  `SELECT m.status, m.contact_id, m.campaign_id, COALESCE(m.user_id, cmp.user_id, c.user_id) AS owner_id
                    FROM messages m
                    LEFT JOIN campaigns cmp ON cmp.id = m.campaign_id
                    LEFT JOIN contacts c ON c.id = m.contact_id
@@ -395,7 +396,10 @@ router.post("/", async (req, res) => {
                 invalidateDashboardCache();
                 emitToTenant(io, existing.rows[0].owner_id, "message_status", {
                   meta_message_id: metaMessageId,
+                  contact_id: existing.rows[0].contact_id,
+                  campaign_id: existing.rows[0].campaign_id,
                   status: newStatus,
+                  error_message: errorMsg,
                   recipient: recipientId,
                 });
               }

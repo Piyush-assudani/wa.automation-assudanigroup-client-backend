@@ -175,6 +175,8 @@ const sendCampaignMessage = async (ctx, message, existingMessageId = null) => {
     sender_phone_number_id: senderPhoneId,
     contact_name: null,
     contact_user_id: campaign.user_id,
+    campaign_id: campaign.id,
+    campaign_name: campaign.name,
     direction: "outbound",
     message_body: `[Template: ${templateName}]`,
     media_url: mediaUrl,
