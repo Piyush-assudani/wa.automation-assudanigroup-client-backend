@@ -37,7 +37,7 @@ const { authenticate } = require("../middleware/authMiddleware");
 const { isValidUuid, isMasterAdmin, getScopeUserId, getOwnerUserId, loadOwned } = require("../services/tenancy");
 const { emitToTenant } = require("../services/realtime");
 const { isReplySql, replyCountsSql } = require("../services/campaignReplies");
-const { liveState, peopleTotalsSql, bestRowsSql, getRounds } = require("../services/campaignStats");
+const { liveState, peopleTotalsSql, bestRowsSql, getRounds, estimateCampaignEta } = require("../services/campaignStats");
 const webWhatsApp = require("../services/webWhatsApp");
 
 // Campaigns from a linked number have the client's own text instead of a Meta template
@@ -337,9 +337,22 @@ router.get("/", async (req, res) => {
         COALESCE(aud.remaining_count, 0) as remaining_count,
         COALESCE(aud.never_attempted_count, 0) as never_attempted_count,
         COALESCE(aud.remaining_count - aud.never_attempted_count, 0) as retryable_failed_count,
-        ms.last_try_at
+        ms.last_try_at,
+        ch.kind as channel_kind,
+        ch.daily_limit as channel_daily_limit,
+        ch.created_at as channel_linked_at,
+        COALESCE(wt.sent_today, 0)::int as channel_sent_today
       FROM public.campaigns c
       LEFT JOIN public.users u ON c.user_id = u.id
+      LEFT JOIN public.user_whatsapp_channels ch ON c.sender_channel_id = ch.id
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int as sent_today
+        FROM public.messages m_t
+        WHERE ch.id IS NOT NULL
+          AND m_t.sender_phone_number_id = ch.phone_number_id
+          AND m_t.direction = 'outbound'
+          AND m_t.timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')
+      ) wt ON true
       LEFT JOIN LATERAL (${peopleTotalsSql("c")}) ms ON true
       LEFT JOIN LATERAL (
         SELECT
@@ -359,11 +372,23 @@ router.get("/", async (req, res) => {
       scopeUserId ? [scopeUserId] : []
     );
     res.json(
-      result.rows.map((c) => ({
-        ...c,
-        ...liveState(c, { active: isCampaignActive(c.id), lastTryAt: c.last_try_at, remaining: c.never_attempted_count }),
-        media_url: publicUrl(c.media_url),
-      }))
+      result.rows.map((c) => {
+        const state = liveState(c, { active: isCampaignActive(c.id), lastTryAt: c.last_try_at, remaining: c.never_attempted_count });
+        const eta = estimateCampaignEta({
+          remaining: c.remaining_count,
+          isWeb: c.message_text != null || c.channel_kind === "web",
+          dailyLimitValue: c.channel_daily_limit,
+          linkedAt: c.channel_linked_at,
+          sentToday: c.channel_sent_today,
+          scheduledAt: state.status === "scheduled" ? c.scheduled_at : null,
+        });
+        return {
+          ...c,
+          ...state,
+          ...eta,
+          media_url: publicUrl(c.media_url),
+        };
+      })
     );
   } catch (err) {
     sendError(res, err, "Failed to list campaigns.");
@@ -376,7 +401,7 @@ router.get("/", async (req, res) => {
 router.get("/:id", async (req, res) => {
   try {
     const { campaign } = req;
-    const [stats, senders, counts, replies, rounds, totals] = await Promise.all([
+    const [stats, senders, counts, replies, rounds, totals, channelMeta] = await Promise.all([
       db.query(`SELECT status, COUNT(*) as count FROM (${bestRowsSql}) m GROUP BY status`, [campaign.id]),
       db.query(
         `SELECT
@@ -399,11 +424,33 @@ router.get("/:id", async (req, res) => {
       db.query(`SELECT rp.* FROM campaigns c CROSS JOIN LATERAL (${replyCountsSql("c")}) rp WHERE c.id = $1`, [campaign.id]),
       getRounds(campaign.id),
       db.query(`SELECT t.* FROM campaigns c CROSS JOIN LATERAL (${peopleTotalsSql("c")}) t WHERE c.id = $1`, [campaign.id]),
+      campaign.sender_channel_id
+        ? db.query(
+            `SELECT ch.kind, ch.daily_limit, ch.created_at,
+                    (SELECT COUNT(*)::int FROM public.messages m_t
+                     WHERE m_t.sender_phone_number_id = ch.phone_number_id
+                       AND m_t.direction = 'outbound'
+                       AND m_t.timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')) AS sent_today
+             FROM public.user_whatsapp_channels ch WHERE ch.id = $1`,
+            [campaign.sender_channel_id]
+          ).catch(() => ({ rows: [] }))
+        : Promise.resolve({ rows: [] }),
     ]);
+    const state = liveState(campaign, { active: isCampaignActive(campaign.id), lastTryAt: totals.rows[0].last_try_at, remaining: counts.never_attempted });
+    const chRow = channelMeta.rows[0];
+    const eta = estimateCampaignEta({
+      remaining: counts.remaining,
+      isWeb: campaign.message_text != null || chRow?.kind === "web",
+      dailyLimitValue: chRow?.daily_limit,
+      linkedAt: chRow?.created_at,
+      sentToday: chRow?.sent_today || 0,
+      scheduledAt: state.status === "scheduled" ? campaign.scheduled_at : null,
+    });
     res.json({
       ...campaign,
       media_url: publicUrl(campaign.media_url),
-      ...liveState(campaign, { active: isCampaignActive(campaign.id), lastTryAt: totals.rows[0].last_try_at, remaining: counts.never_attempted }),
+      ...state,
+      ...eta,
       stats: stats.rows,
       ...replies.rows[0],
       sender_breakdown: senders.rows,

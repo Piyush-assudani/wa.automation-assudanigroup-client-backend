@@ -77,4 +77,97 @@ const liveState = (campaign, { active, lastTryAt, remaining }) => {
   return { status: remaining > 0 ? "paused" : "completed", is_running: false };
 };
 
-module.exports = { liveState, peopleTotalsSql, bestRowsSql, getRounds, supersededSql };
+const { dailyLimit: webDailyLimit, closedUntil, nextMorning } = require("./webPace");
+
+const WEB_AVG_SECONDS_PER_MSG = (45 + 90) / 2 + ((4 + 8) / 2) * 60 / ((15 + 20) / 2); // ~88.1s
+const META_AVG_SECONDS_PER_MSG = 1.0;
+const IST_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WINDOW_MS = 11 * 60 * 60 * 1000; // 9 AM - 8 PM IST
+
+const formatDuration = (totalSeconds) => {
+  const secs = Math.max(0, Math.round(totalSeconds));
+  if (secs < 60) return `~${secs} sec`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `~${mins} min`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `~${hours} hr ${remMins} min` : `~${hours} hr`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `~${days}d ${remHours}h` : `~${days}d`;
+};
+
+/**
+ * Estimates remaining active sending time and calendar finish timestamp.
+ * Accounts for WhatsApp Web's 45-90s gap + rest breaks + daily limit + 9 AM-8 PM IST window.
+ */
+const estimateCampaignEta = ({ remaining, isWeb, dailyLimitValue, linkedAt, sentToday = 0, scheduledAt = null, now = Date.now() }) => {
+  const count = Math.max(0, Number(remaining) || 0);
+  if (count === 0) {
+    return { eta_seconds: 0, eta_finish_at: null, eta_label: null, eta_days: 0, eta_daily_limit: null };
+  }
+
+  const perMsgSec = isWeb ? WEB_AVG_SECONDS_PER_MSG : META_AVG_SECONDS_PER_MSG;
+  const activeSeconds = Math.round(count * perMsgSec);
+  const scheduledMs = scheduledAt ? new Date(scheduledAt).getTime() : 0;
+  const startMs = scheduledMs > now ? scheduledMs : now;
+
+  if (!isWeb) {
+    return {
+      eta_seconds: activeSeconds,
+      eta_finish_at: new Date(startMs + activeSeconds * 1000).toISOString(),
+      eta_label: formatDuration(activeSeconds),
+      eta_days: 1,
+      eta_daily_limit: null,
+    };
+  }
+
+  const limit = webDailyLimit({ daily_limit: dailyLimitValue, created_at: linkedAt });
+  const maxByWindow = Math.max(1, Math.floor((WINDOW_MS / 1000) / perMsgSec)); // ~449 msgs/day in 9 AM-8 PM
+  const perDayCap = Math.max(1, Math.min(limit, maxByWindow));
+
+  let left = count;
+  let cursor = startMs;
+  let dayIndex = 0;
+
+  // Walk forward day by day within 9 AM - 8 PM IST windows (cap safety at 365 days)
+  while (left > 0 && dayIndex < 365) {
+    const isToday = dayIndex === 0;
+    const isClosed = closedUntil(cursor);
+    if (isClosed) {
+      cursor = isClosed.getTime();
+    }
+    const dayStartIst = Math.floor((cursor + IST_MS) / DAY_MS) * DAY_MS - IST_MS;
+    const windowEnd = dayStartIst + 20 * 60 * 60 * 1000;
+    const availMs = Math.max(0, windowEnd - cursor);
+    const availByClock = Math.floor((availMs / 1000) / perMsgSec);
+    const availByLimit = isToday && scheduledMs <= now ? Math.max(0, limit - Math.max(0, Number(sentToday) || 0)) : limit;
+    const canSendNow = Math.min(left, availByClock, availByLimit);
+
+    if (canSendNow > 0) {
+      cursor += canSendNow * perMsgSec * 1000;
+      left -= canSendNow;
+    }
+    if (left > 0) {
+      cursor = nextMorning(cursor).getTime();
+      dayIndex += 1;
+    }
+  }
+
+  const days = Math.max(1, Math.ceil(count / perDayCap));
+  const finishIso = new Date(Math.round(cursor)).toISOString();
+  const label = days > 1
+    ? `${formatDuration(activeSeconds)} active (~${days} days at ${perDayCap}/day)`
+    : formatDuration(activeSeconds);
+
+  return {
+    eta_seconds: activeSeconds,
+    eta_finish_at: finishIso,
+    eta_label: label,
+    eta_days: days,
+    eta_daily_limit: limit,
+  };
+};
+
+module.exports = { liveState, peopleTotalsSql, bestRowsSql, getRounds, supersededSql, estimateCampaignEta };
