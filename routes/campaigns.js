@@ -538,7 +538,19 @@ FAILURE_FILTERS["other-failed"] = `NOT (${Object.values(FAILURE_FILTERS).join(" 
  * Sends one more round of the same campaign to people who have not received it.
  * `onlyContacts` limits the round to some of them. Returns { status, body }.
  */
-const startRound = async (req, { onlyContacts = null, includeFailed = true, batchSize = null, maxFailures = null, ignoreHours = false } = {}) => {
+const startRound = async (
+  req,
+  {
+    onlyContacts = null,
+    includeFailed = true,
+    batchSize = null,
+    maxFailures = null,
+    ignoreHours = false,
+    senderChannelId = null,
+    overrideTemplateName = null,
+    overrideMessageText = null,
+  } = {}
+) => {
   const { campaign } = req;
   // Reserved before the first await, so two clicks cannot both start sending
   if (!reserveCampaign(campaign.id)) {
@@ -580,27 +592,95 @@ const startRound = async (req, { onlyContacts = null, includeFailed = true, batc
     const guard = validateCampaignGuardrails(batch.length);
     if (!guard.allowed) return { status: 400, body: { error: guard.error } };
 
-    const sender = await resolveCampaignSender(campaign);
-    if (sender.config?.kind === "web") {
+    // Use chosen sender override (WhatsApp Web <-> Meta API switch on resume) or keep the campaign's original sender
+    const switching = !!senderChannelId;
+    if (switching && senderChannelId !== "company" && !isValidUuid(senderChannelId)) {
+      return { status: 400, body: { error: "Selected WhatsApp number is invalid." } };
+    }
+    const sender = switching
+      ? await resolveSender(campaign.user_id, senderChannelId)
+      : await resolveCampaignSender(campaign);
+
+    if (switching && senderChannelId !== "company" && !sender.channelId) {
+      return { status: 404, body: { error: "Selected WhatsApp number was not found for this account." } };
+    }
+
+    const isWeb = sender.config?.kind === "web";
+    if (isWeb) {
       const blocked = await webWhatsApp.sendingBlocked(sender.config);
       if (blocked) return { status: 409, body: { error: blocked } };
     }
+
+    const activeMessageText = isWeb
+      ? (overrideMessageText !== null && overrideMessageText !== undefined ? String(overrideMessageText).trim() : String(campaign.message_text || "").trim())
+      : null;
+
+    if (isWeb && !activeMessageText && !campaign.media_url) {
+      return { status: 400, body: { error: "Please enter a message to send via WhatsApp Web." } };
+    }
+
+    const activeTemplateName = isWeb
+      ? OWN_MESSAGE
+      : (overrideTemplateName ? String(overrideTemplateName).trim() : (campaign.template_name && campaign.template_name !== OWN_MESSAGE ? campaign.template_name : ""));
+
+    if (!isWeb && !activeTemplateName) {
+      return { status: 400, body: { error: "Please select an approved Meta template to resume via Meta API." } };
+    }
+
     let template;
     try {
-      template = await inspectTemplate(sender.config, campaign.template_name, campaign.language_code);
+      template = await inspectTemplate(sender.config, activeTemplateName, campaign.language_code);
     } catch (e) {
       return { status: 422, body: { error: `Could not read the template from Meta: ${e.message}` } };
     }
-    const category = template.category || campaign.template_category || "marketing";
+    if (!isWeb && !template.found) {
+      return { status: 400, body: { error: `Template "${activeTemplateName}" was not found on this Meta API account.` } };
+    }
+    if (!isWeb && !template.approved) {
+      return { status: 400, body: { error: `Template "${activeTemplateName}" is not approved yet (${template.status}).` } };
+    }
+    if (!isWeb && template.headerFormat && !campaign.media_id && !campaign.media_url) {
+      return { status: 400, body: { error: `Template "${activeTemplateName}" requires a ${template.headerFormat} header, which this campaign does not have.` } };
+    }
+
+    const category = isWeb ? "web" : (template.category || campaign.template_category || "marketing");
+    const resolvedLanguage = isWeb ? null : (template.language || campaign.language_code || "en_US");
     const walletError = await checkWallet(campaign.user_id, batch.length, category);
     if (walletError) return { status: 402, body: walletError };
-    await db.query("UPDATE campaigns SET template_category = $1 WHERE id = $2", [category, campaign.id]);
+
+    if (switching || overrideTemplateName || overrideMessageText !== null) {
+      await db.query(
+        `UPDATE campaigns
+         SET sender_channel_id = $1,
+             sender_phone_number_id = $2,
+             sender_phone_number = $3,
+             sender_name = $4,
+             template_name = $5,
+             language_code = $6,
+             template_category = $7,
+             message_text = $8
+         WHERE id = $9`,
+        [
+          sender.channelId,
+          sender.phoneId,
+          sender.phone,
+          sender.name,
+          activeTemplateName,
+          resolvedLanguage,
+          category,
+          isWeb ? activeMessageText : null,
+          campaign.id,
+        ]
+      );
+    } else {
+      await db.query("UPDATE campaigns SET template_category = $1 WHERE id = $2", [category, campaign.id]);
+    }
 
     handedOver = true;
     processCampaign(
-      buildMessages(batch, template.paramCount, campaign.message_text), campaign.id, campaign.template_name,
-      template.language || campaign.language_code || "en_US", req.app.get("io"),
-      campaign.media_id, campaign.media_type || template.headerFormat, campaign.media_url,
+      buildMessages(batch, template.paramCount, isWeb ? activeMessageText : null), campaign.id, activeTemplateName,
+      resolvedLanguage || "en_US", req.app.get("io"),
+      isWeb ? null : campaign.media_id, campaign.media_type || template.headerFormat, campaign.media_url,
       sender.config, sender.phoneId, sender.phone,
       { maxConsecutiveFailures: maxFailures || campaign.max_consecutive_failures || 3, partial: batch.length < remaining.length || !!onlyContacts, ignoreHours }
     ).catch((err) => console.error("❌ Background campaign round error:", err.message));
@@ -608,12 +688,15 @@ const startRound = async (req, { onlyContacts = null, includeFailed = true, batc
     const again = batch.filter((c) => c.was_failed).length;
     const fresh = batch.length - again;
     const left = remaining.length - batch.length;
+    const modeLabel = isWeb ? "WhatsApp Web" : "Meta API";
     const parts = [fresh && `${fresh} for the first time`, again && `${again} again after a failed try`].filter(Boolean).join(", ");
     return {
       status: 200,
       body: {
         success: true,
-        message: `Sending to ${batch.length} ${batch.length === 1 ? "person" : "people"}: ${parts}.${left > 0 ? ` ${left} more remain after this batch.` : ""}`,
+        mode: isWeb ? "web" : "meta",
+        sender_phone: sender.phone,
+        message: `Sending via ${modeLabel} (${sender.phone || "default"}) to ${batch.length} ${batch.length === 1 ? "person" : "people"}: ${parts}.${left > 0 ? ` ${left} more remain after this batch.` : ""}`,
         resumed_count: batch.length,
         retried: again,
         total_remaining_before: remaining.length,
@@ -676,6 +759,9 @@ router.post("/:id/resume", async (req, res) => {
       batchSize: positiveInt(req.body?.batch_size),
       maxFailures: positiveInt(req.body?.max_consecutive_failures),
       ignoreHours: isTrue(req.body?.send_now) || isTrue(req.body?.ignore_hours),
+      senderChannelId: typeof req.body?.sender_channel_id === "string" && req.body.sender_channel_id.trim() ? req.body.sender_channel_id.trim() : null,
+      overrideTemplateName: typeof req.body?.template_name === "string" && req.body.template_name.trim() ? req.body.template_name.trim() : null,
+      overrideMessageText: typeof req.body?.message_text === "string" ? req.body.message_text : null,
     });
     res.status(result.status).json(result.body);
   } catch (err) {
