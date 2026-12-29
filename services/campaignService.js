@@ -150,7 +150,15 @@ const inspectTemplate = async (config, name, language = null) => {
 
   const header = tpl.components?.find((c) => c.type === "HEADER");
   const body = tpl.components?.find((c) => c.type === "BODY");
+  const buttonsComp = tpl.components?.find((c) => c.type === "BUTTONS");
+  const buttons = Array.isArray(buttonsComp?.buttons) ? buttonsComp.buttons : [];
+  const otpButtonIndex = buttons.findIndex(
+    (b) =>
+      b.type === "OTP" ||
+      (b.type === "URL" && typeof b.url === "string" && (b.url.includes("otp_type=") || /\{\{1\}\}/.test(b.url) && String(tpl.category || "").toUpperCase() === "AUTHENTICATION"))
+  );
   const params = body?.text?.match(/\{\{\d+\}\}/g) || [];
+  const isAuth = String(tpl.category || "").toUpperCase() === "AUTHENTICATION";
   return {
     found: true,
     approved: !tpl.status || isLive(tpl),
@@ -158,7 +166,9 @@ const inspectTemplate = async (config, name, language = null) => {
     language: tpl.language || null,
     category: tpl.category ? String(tpl.category).toLowerCase() : null,
     headerFormat: ["IMAGE", "VIDEO", "DOCUMENT"].includes(header?.format) ? header.format.toLowerCase() : null,
-    paramCount: new Set(params).size,
+    paramCount: isAuth ? Math.max(1, new Set(params).size) : new Set(params).size,
+    hasOtpButton: otpButtonIndex !== -1,
+    otpButtonIndex: otpButtonIndex !== -1 ? otpButtonIndex : 0,
   };
 };
 

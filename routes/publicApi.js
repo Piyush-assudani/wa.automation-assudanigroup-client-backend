@@ -6,12 +6,24 @@
 const express = require("express");
 const router = express.Router();
 const rateLimit = require("express-rate-limit");
+const crypto = require("crypto");
 const db = require("../db");
 const { loadSessionUser, getTenantMetaConfig } = require("../middleware/authMiddleware");
 const { isValidUuid } = require("../services/tenancy");
 const { findKey } = require("../services/apiAccess");
 const { deliverMessage } = require("../services/outbound");
 const { inspectTemplate } = require("../services/campaignService");
+const {
+  DEFAULT_OTP_TEMPLATE,
+  DEFAULT_OTP_LANGUAGE,
+  RESEND_COOLDOWN_SECONDS,
+  generateOtp,
+  hashOtp,
+  safeEqualHex,
+  normalizePurpose,
+  buildOtpTemplateComponents,
+  buildOtpFallbackText,
+} = require("../services/otpService");
 const { getTemplates, sendTextMessage, sendTemplateMessage, sendMediaMessage } = require("../services/metaApi");
 const { waitForApiTurn } = require("../services/webPace");
 const { getIdempotentResponse, saveIdempotentResponse } = require("../services/idempotency");
@@ -309,6 +321,313 @@ router.get("/templates", handle(async (req, res) => {
       text: t.components?.find((c) => c.type === "BODY")?.text || "",
     })),
   });
+}));
+
+// Active OTP send locks per key+phone+purpose so concurrent calls cannot bypass cooldown
+const otpInFlight = new Set();
+
+/**
+ * POST /api/v1/otp/send
+ * Generates a cryptographically secure OTP, stores only its HMAC hash with expiry & attempt limits,
+ * and sends it via the workspace's approved Meta AUTHENTICATION template (or WhatsApp Web fallback).
+ */
+router.post("/otp/send", handle(async (req, res) => {
+  const { apiKey } = req;
+  const body = req.body || {};
+  const phone = readPhone(body.to);
+  const purpose = normalizePurpose(body.purpose);
+  const length = Math.min(Math.max(parseInt(body.length, 10) || 6, 4), 8);
+  const expiryMinutes = Math.min(Math.max(parseInt(body.expiry_minutes, 10) || 5, 1), 30);
+  const maxAttempts = Math.min(Math.max(parseInt(body.max_attempts, 10) || 5, 1), 10);
+  const cooldownSeconds = body.cooldown_seconds !== undefined
+    ? Math.min(Math.max(parseInt(body.cooldown_seconds, 10) || 0, 0), 300)
+    : RESEND_COOLDOWN_SECONDS;
+
+  const lockKey = `${apiKey.id}:${phone}:${purpose}`;
+  if (otpInFlight.has(lockKey)) {
+    throw refuse(409, "in_progress", "An OTP is already being sent to this number. Wait a moment.");
+  }
+  otpInFlight.add(lockKey);
+
+  try {
+    // Cooldown anti-spam check
+    if (cooldownSeconds > 0) {
+      const recent = await db.query(
+        `SELECT created_at FROM public.otp_verifications
+         WHERE user_id = $1 AND api_key_id = $2 AND phone_number = $3 AND purpose = $4
+           AND created_at > NOW() - make_interval(secs => $5)
+         ORDER BY created_at DESC LIMIT 1`,
+        [apiKey.user_id, apiKey.id, phone, purpose, cooldownSeconds]
+      );
+      if (recent.rows[0]) {
+        const elapsed = Math.floor((Date.now() - new Date(recent.rows[0].created_at).getTime()) / 1000);
+        const retryAfter = Math.max(1, cooldownSeconds - elapsed);
+        return res.status(429).json({
+          error: {
+            code: "otp_cooldown",
+            message: `Please wait ${retryAfter} second(s) before requesting another OTP.`,
+          },
+          retry_after_seconds: retryAfter,
+        });
+      }
+    }
+
+    const config = await loadSender(apiKey);
+    const isWeb = config?.kind === "web";
+
+    const contact = (await db.query(
+      `WITH added AS (
+         INSERT INTO contacts (phone_number, name, user_id) VALUES ($1, $2, $3)
+         ON CONFLICT (phone_number) DO NOTHING RETURNING *
+       ) SELECT * FROM added UNION ALL SELECT * FROM contacts WHERE phone_number = $1 LIMIT 1`,
+      [phone, text(body.name, 255) || null, apiKey.user_id]
+    )).rows[0];
+
+    const otpId = crypto.randomUUID();
+    const code = generateOtp(length);
+    const codeHash = hashOtp(otpId, code);
+    const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
+
+    let sendPayload;
+    if (isWeb) {
+      const blocked = await webWhatsApp.sendingBlocked(config);
+      if (blocked) throw refuse(409, "sender_not_ready", blocked);
+      if (!(await waitForApiTurn(config.channelId))) {
+        throw refuse(429, "too_fast", "Too many messages are waiting for this WhatsApp Web number. Try again in a few seconds.");
+      }
+      const messageText = buildOtpFallbackText(code, { brand: body.brand, expiryMinutes });
+      sendPayload = {
+        category: "authentication",
+        body: `[OTP Verification: ${"*".repeat(length)} (${purpose})]`,
+        templateParams: null,
+        send: (cfg) => sendTextMessage(contact.phone_number, messageText, cfg),
+      };
+    } else {
+      const templateName = text(body.template?.name, 512) || DEFAULT_OTP_TEMPLATE;
+      const templateLang = text(body.template?.language, 20) || DEFAULT_OTP_LANGUAGE;
+      let template;
+      try {
+        template = await findTemplate(config, templateName, templateLang);
+      } catch (err) {
+        throw refuse(424, "meta_unavailable", `Could not read the OTP template from Meta: ${err.message}`);
+      }
+      if (!template.found || !template.approved) {
+        throw refuse(
+          400,
+          "template_not_ready",
+          `The OTP template "${templateName}" does not exist or is not approved yet.`
+        );
+      }
+      const components = buildOtpTemplateComponents(code, {
+        hasOtpButton: template.hasOtpButton,
+        otpButtonIndex: template.otpButtonIndex || 0,
+      });
+      sendPayload = {
+        category: "authentication",
+        body: `[OTP Verification: ${"*".repeat(length)} (${purpose})]`,
+        templateParams: null, // Never leak plain OTP code in chat history
+        send: (cfg) => sendTemplateMessage(contact.phone_number, templateName, template.language || templateLang, components, cfg),
+      };
+    }
+
+    const result = await deliverMessage(req.app.get("io"), {
+      ...sendPayload,
+      contact,
+      config,
+      ownerId: apiKey.user_id,
+      payerId: apiKey.user_id,
+      apiKeyId: apiKey.id,
+      description: `OTP (${apiKey.name} / ${purpose}) to ${phone}`,
+    });
+
+    if (result.status !== 201) {
+      return res.status(result.status).json({
+        error: {
+          code: result.status === 402 ? "low_balance" : result.body.uncertain ? "not_confirmed" : "send_failed",
+          message: result.body.details || result.body.error,
+        },
+      });
+    }
+
+    // Invalidate older active OTPs for this same key + phone + purpose, then save the new hash
+    const client = await db.getClient();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE public.otp_verifications
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND api_key_id = $2 AND phone_number = $3 AND purpose = $4
+           AND verified_at IS NULL AND invalidated_at IS NULL`,
+        [apiKey.user_id, apiKey.id, phone, purpose]
+      );
+      await client.query(
+        `INSERT INTO public.otp_verifications
+           (id, api_key_id, user_id, phone_number, purpose, code_hash, code_length, expires_at, max_attempts, message_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [otpId, apiKey.id, apiKey.user_id, phone, purpose, codeHash, length, expiresAt.toISOString(), maxAttempts, result.body.id]
+      );
+      await client.query("COMMIT");
+    } catch (dbErr) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw dbErr;
+    } finally {
+      client.release();
+    }
+
+    return res.status(201).json({
+      otp_id: otpId,
+      to: phone,
+      purpose,
+      length,
+      expires_at: expiresAt.toISOString(),
+      expires_in_seconds: expiryMinutes * 60,
+      max_attempts: maxAttempts,
+      message_id: result.body.id,
+      status: "sent",
+    });
+  } finally {
+    otpInFlight.delete(lockKey);
+  }
+}));
+
+/**
+ * POST /api/v1/otp/verify
+ * Verifies a user-submitted OTP atomically with row locking, expiry, and attempt limits.
+ * An OTP can only be verified once.
+ */
+router.post("/otp/verify", handle(async (req, res) => {
+  const { apiKey } = req;
+  const body = req.body || {};
+  const rawCode = typeof body.code === "string" || typeof body.code === "number" ? String(body.code).trim() : "";
+  if (!/^\d{4,8}$/.test(rawCode)) {
+    return res.status(400).json({
+      verified: false,
+      error: { code: "invalid_code_format", message: "`code` must be a 4 to 8 digit OTP." },
+    });
+  }
+
+  const otpId = typeof body.otp_id === "string" && body.otp_id.trim() ? body.otp_id.trim() : null;
+  if (otpId && !isValidUuid(otpId)) {
+    return res.status(400).json({
+      verified: false,
+      error: { code: "invalid_otp_id", message: "`otp_id` must be a valid UUID." },
+    });
+  }
+
+  const phone = !otpId ? readPhone(body.to) : (body.to ? readPhone(body.to) : null);
+  const purpose = normalizePurpose(body.purpose);
+
+  const client = await db.getClient();
+  try {
+    await client.query("BEGIN");
+
+    const found = otpId
+      ? await client.query(
+          `SELECT * FROM public.otp_verifications
+           WHERE id = $1 AND user_id = $2 AND api_key_id = $3
+           FOR UPDATE`,
+          [otpId, apiKey.user_id, apiKey.id]
+        )
+      : await client.query(
+          `SELECT * FROM public.otp_verifications
+           WHERE user_id = $1 AND api_key_id = $2 AND phone_number = $3 AND purpose = $4
+             AND invalidated_at IS NULL
+           ORDER BY created_at DESC LIMIT 1
+           FOR UPDATE`,
+          [apiKey.user_id, apiKey.id, phone, purpose]
+        );
+
+    const record = found.rows[0];
+    if (!record || record.invalidated_at) {
+      await client.query("COMMIT");
+      return res.status(404).json({
+        verified: false,
+        error: { code: "otp_not_found", message: "No active OTP found. Request a new OTP." },
+      });
+    }
+
+    if (phone && record.phone_number !== phone) {
+      await client.query("COMMIT");
+      return res.status(404).json({
+        verified: false,
+        error: { code: "otp_not_found", message: "No active OTP found for this phone number." },
+      });
+    }
+
+    if (record.verified_at) {
+      await client.query("COMMIT");
+      return res.status(409).json({
+        verified: false,
+        error: { code: "otp_already_used", message: "This OTP has already been verified." },
+      });
+    }
+
+    if (new Date(record.expires_at).getTime() <= Date.now()) {
+      await client.query("UPDATE public.otp_verifications SET invalidated_at = NOW() WHERE id = $1", [record.id]);
+      await client.query("COMMIT");
+      return res.status(410).json({
+        verified: false,
+        error: { code: "otp_expired", message: "This OTP has expired. Request a new OTP." },
+      });
+    }
+
+    if (record.attempts >= record.max_attempts) {
+      await client.query("UPDATE public.otp_verifications SET invalidated_at = NOW() WHERE id = $1", [record.id]);
+      await client.query("COMMIT");
+      return res.status(429).json({
+        verified: false,
+        attempts_remaining: 0,
+        error: { code: "too_many_attempts", message: "Too many wrong attempts. Request a new OTP." },
+      });
+    }
+
+    const candidateHash = hashOtp(record.id, rawCode);
+    const matched = safeEqualHex(candidateHash, record.code_hash);
+
+    if (!matched) {
+      const nextAttempts = record.attempts + 1;
+      const exhausted = nextAttempts >= record.max_attempts;
+      await client.query(
+        `UPDATE public.otp_verifications
+         SET attempts = $2, invalidated_at = CASE WHEN $3 THEN NOW() ELSE invalidated_at END
+         WHERE id = $1`,
+        [record.id, nextAttempts, exhausted]
+      );
+      await client.query("COMMIT");
+      return res.status(exhausted ? 429 : 400).json({
+        verified: false,
+        attempts_remaining: Math.max(0, record.max_attempts - nextAttempts),
+        error: {
+          code: exhausted ? "too_many_attempts" : "invalid_otp",
+          message: exhausted
+            ? "Too many wrong attempts. This OTP is now disabled. Request a new OTP."
+            : "Incorrect OTP. Please try again.",
+        },
+      });
+    }
+
+    const updated = await client.query(
+      `UPDATE public.otp_verifications
+       SET verified_at = NOW(), attempts = attempts + 1
+       WHERE id = $1
+       RETURNING verified_at`,
+      [record.id]
+    );
+    await client.query("COMMIT");
+
+    return res.status(200).json({
+      verified: true,
+      otp_id: record.id,
+      phone: record.phone_number,
+      purpose: record.purpose,
+      verified_at: updated.rows[0].verified_at,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }));
 
 router.use((req, res) => res.status(404).json({ error: { code: "not_found", message: "This address does not exist." } }));

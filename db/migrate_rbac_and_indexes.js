@@ -276,6 +276,28 @@ async function runRbacAndIndexMigration() {
     ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS api_key_id UUID;
     CREATE INDEX IF NOT EXISTS idx_messages_api_key ON public.messages(api_key_id) WHERE api_key_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON public.messages(sender_phone_number_id, timestamp DESC);
+
+    -- ============================================
+    -- 9. OTP Verification Codes (hashed, expiring, attempt-limited)
+    -- ============================================
+    CREATE TABLE IF NOT EXISTS public.otp_verifications (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      api_key_id UUID REFERENCES public.api_keys(id) ON DELETE SET NULL,
+      user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+      phone_number VARCHAR(20) NOT NULL,
+      purpose VARCHAR(60) NOT NULL DEFAULT 'login',
+      code_hash CHAR(64) NOT NULL,
+      code_length SMALLINT NOT NULL DEFAULT 6,
+      expires_at TIMESTAMPTZ NOT NULL,
+      attempts SMALLINT NOT NULL DEFAULT 0,
+      max_attempts SMALLINT NOT NULL DEFAULT 5,
+      verified_at TIMESTAMPTZ,
+      invalidated_at TIMESTAMPTZ,
+      message_id UUID REFERENCES public.messages(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_otp_lookup ON public.otp_verifications(user_id, phone_number, purpose, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_otp_expires ON public.otp_verifications(expires_at);
   `;
 
   await db.query(sql);
